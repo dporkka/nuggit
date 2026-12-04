@@ -167,30 +167,20 @@ pub(crate) trait Sink: Send + Sync {
     async fn deliver(&self, batch: &[RefEvent]) -> anyhow::Result<()>;
 }
 
+#[path = "webhook_batch.rs"]
+mod webhook_batch;
+#[path = "webhook_delivery.rs"]
+mod webhook_delivery;
+
 pub(crate) struct WebhookSink {
-    url: String,
-    secret: Option<Vec<u8>>,
-    client: reqwest::Client,
+    delivery: webhook_delivery::WebhookDelivery,
 }
 
 impl WebhookSink {
     pub fn new(url: String, secret: Option<String>) -> Self {
-        WebhookSink {
-            url,
-            secret: secret.map(|s| s.into_bytes()),
-            client: reqwest::Client::builder()
-                .timeout(std::time::Duration::from_secs(10))
-                .build()
-                .expect("reqwest client"),
+        Self {
+            delivery: webhook_delivery::WebhookDelivery::new(url, secret),
         }
-    }
-
-    /// `sha256=<hex>` over `body` with the shared secret.
-    pub fn signature(secret: &[u8], body: &[u8]) -> String {
-        use hmac::{Hmac, Mac};
-        let mut mac = Hmac::<sha2::Sha256>::new_from_slice(secret).expect("hmac key");
-        mac.update(body);
-        format!("sha256={}", hex::encode(mac.finalize().into_bytes()))
     }
 }
 
@@ -200,24 +190,7 @@ impl Sink for WebhookSink {
         "webhook"
     }
     async fn deliver(&self, batch: &[RefEvent]) -> anyhow::Result<()> {
-        use sha1::Digest;
-        let body = serde_json::to_vec(batch)?;
-        let delivery = hex::encode(sha1::Sha1::digest(&body));
-        let mut req = self
-            .client
-            .post(&self.url)
-            .header(reqwest::header::CONTENT_TYPE, "application/json")
-            .header("x-walgit-delivery", delivery);
-        if let Some(secret) = &self.secret {
-            req = req.header("x-walgit-signature", Self::signature(secret, &body));
-        }
-        let resp = req.body(body).send().await?;
-        anyhow::ensure!(
-            resp.status().is_success(),
-            "webhook returned {}",
-            resp.status()
-        );
-        Ok(())
+        self.delivery.deliver(batch).await
     }
 }
 
