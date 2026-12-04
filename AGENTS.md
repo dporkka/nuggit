@@ -397,6 +397,12 @@ decision in §4 — or the PR is; never "fix later".
   catch-up is exactly the slots missed; for a client fetching several times a day, upload-pack's thin pack is
   smaller than an hourly bundle — bundles pay off for fresh clones and far-behind clients.
 
+- **D42 (2026-12-04)** **Webhook delivery bodies are bounded (10 MiB).** The D32 cursor advances
+  only after all ordered independently signed arrays succeed. Partial acknowledgement is replayable;
+  redirect responses fail; an individual oversized event blocks advancement. Consumer deduplication
+  is per event identity within a trusted forge instance. See `docs/EVENTS.md`. WAL read bounds and
+  retention-gap reconciliation are separate concerns.
+
 Decision identifiers are stable; gaps in the numbering are intentional.
 
 ---

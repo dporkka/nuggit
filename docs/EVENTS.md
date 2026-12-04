@@ -57,7 +57,7 @@ Only `ref` events exist. Not events: push denials and auth failures (metrics + l
 
 ## Delivery: the webhook
 
-Each catch-up `POST`s one JSON **array** of events (a batch: everything in `(cursor, head_seq]`) to
+Each catch-up sends ordered JSON **arrays** covering all events in `(cursor, head_seq]` to
 `events.webhook_url` with:
 
 ```
@@ -66,8 +66,14 @@ X-Walgit-Delivery:   <sha1 hex of the body>                 # the batch's id; sa
 X-Walgit-Signature:  sha256=<hex HMAC-SHA256(body, events.webhook_secret)>   # when a secret is configured
 ```
 
-Answer 2xx to acknowledge; anything else (or a timeout, 10 s) leaves the cursor where it was and the bridge
-retries the same range on the next wake-up. A consumer therefore sees at-least-once delivery of whole batches.
+Each request body is at most 10 MiB, including JSON array brackets and separators. A single event that
+cannot fit is rejected without advancing the cursor. Each array is signed and hashed independently;
+redirect responses are failures, not a new delivery destination. Answer 2xx to acknowledge. If any
+request fails or times out (10 s per request), the cursor stays at its previous value and the next
+wake-up replays the range, including already acknowledged chunks. The consumer must deduplicate
+by event identity, not solely by body digest: chunk boundaries can change with a newer head.
+The cursor advances only after every chunk has succeeded. This bounds HTTP bodies, not the
+bridge's entire in-memory WAL catch-up range.
 Verify the signature with a constant-time compare before parsing.
 
 **Backfill contract (normative for consumers):** on any gap, read the WAL log from your last known seq
@@ -116,6 +122,6 @@ sweep_interval = "5m"
 ## Consumer checklist
 
 1. Verify `X-Walgit-Signature` (if you set a secret), then parse the array.
-2. Dedup on `(repo, _walgit.seq, ref_name)` (or on `X-Walgit-Delivery` per batch).
+2. Dedup durably on `(repo, _walgit.seq, ref_name)` within a trusted forge instance; the delivery digest is not a substitute for per-event identity.
 3. Order by `_walgit.seq` within a repo; do not assume order across repos.
 4. On a gap alert from the bridge, backfill from `walgit wal ls <repo> --from <seq>`.
