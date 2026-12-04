@@ -257,3 +257,60 @@ async fn bridge_sink_failure_keeps_the_cursor() -> TestResult {
     assert_eq!(resp.status(), 503, "non-2xx so Pub/Sub redelivers");
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn bridge_retention_gap_freezes_cold_cursor() -> TestResult {
+    let (url, captured) = webhook().await;
+    let server = Server::start_with_tweak(bridge_cfg(&url, Duration::ZERO)).await?;
+    let bridge = server.state.bridge.clone().expect("bridge enabled");
+    server.put_repo("t", "r").await?;
+    let id = walgit_git::RepoId::new("t", "r")?;
+    let src = TestRepo::synthetic(1, 1)?;
+    git_in(&src, &["commit", "--allow-empty", "-m", "a"])?;
+    git_in(&src, &["branch", "-M", "main"])?;
+    git_in(
+        &src,
+        &["remote", "add", "origin", &server.repo_url("t", "r")],
+    )?;
+    git_in(&src, &["push", "-u", "origin", "main"])?;
+    let handle = server.state.registry.open(&id).await?;
+    assert_eq!(
+        handle.read_log_bounded(1, 1, 32 * 1024 * 1024).await?.len(),
+        1
+    );
+    assert!(handle.read_log_bounded(1, 1, 1).await.is_err());
+    let cp = handle.write_checkpoint().await?;
+    assert_eq!(cp.seq, 1);
+    assert_eq!(handle.manifest().min_seq, 2);
+    let err = bridge
+        .catch_up(&id)
+        .await
+        .expect_err("cold cursor has missing history");
+    assert!(err.to_string().contains("retention gap"), "{err:#}");
+    assert_eq!(cursor_seq(&server, "t", "r").await, None);
+    assert!(captured.lock().unwrap().is_empty());
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn bridge_ahead_cursor_is_not_rewritten() -> TestResult {
+    use walgit_store::{ObjectStoreExt, PutMode};
+    let (url, captured) = webhook().await;
+    let server = Server::start_with_tweak(bridge_cfg(&url, Duration::ZERO)).await?;
+    let bridge = server.state.bridge.clone().expect("bridge enabled");
+    server.put_repo("t", "r").await?;
+    let id = walgit_git::RepoId::new("t", "r")?;
+    let handle = server.state.registry.open(&id).await?;
+    handle
+        .store()
+        .put_bytes(
+            "events/cursor.json",
+            serde_json::to_vec(&serde_json::json!({"published_seq":9,"updated_at":"fixture"}))?,
+            PutMode::Create,
+        )
+        .await?;
+    assert!(bridge.catch_up(&id).await.is_err());
+    assert_eq!(cursor_seq(&server, "t", "r").await, Some(9));
+    assert!(captured.lock().unwrap().is_empty());
+    Ok(())
+}

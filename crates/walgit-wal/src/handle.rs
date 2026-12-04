@@ -1260,6 +1260,17 @@ impl RepoHandle {
         crate::log_reader::read_log_impl(self, from_seq, to_seq).await
     }
 
+    /// Read a finite log range with a cumulative object-byte budget.
+    /// Callers requiring complete coverage must validate returned sequences.
+    pub async fn read_log_bounded(
+        &self,
+        from_seq: u64,
+        to_seq: u64,
+        max_bytes: usize,
+    ) -> Result<Vec<walgit_proto::v1::LogEntry>, WalError> {
+        crate::log_reader::read_log_with_budget(self, from_seq, Some(to_seq), Some(max_bytes)).await
+    }
+
     // ---- internal helpers ----
 
     fn freshness_ttl_active(&self) -> bool {

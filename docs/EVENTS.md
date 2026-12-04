@@ -20,7 +20,7 @@ Invariants:
 3. No lost events: the cursor advances only after the webhook answered 2xx. Duplicates are possible
    (at-least-once) and carry a deterministic dedup key. What *can* happen is a **gap when the bridge lags behind
    log retention** (entries folded into a checkpoint before they were read): counted (`events_bridge_gap_total`)
-   and warned, never silently repaired — consumers backfill from the WAL.
+   and warned; catch-up fails with the cursor unchanged. Reconciliation is required before resuming.
 4. One producer, one instance.
 
 Only `ref` events exist. Not events: push denials and auth failures (metrics + logs), LFS, compaction/checkpoints
@@ -72,13 +72,20 @@ redirect responses are failures, not a new delivery destination. Answer 2xx to a
 request fails or times out (10 s per request), the cursor stays at its previous value and the next
 wake-up replays the range, including already acknowledged chunks. The consumer must deduplicate
 by event identity, not solely by body digest: chunk boundaries can change with a newer head.
-The cursor advances only after every chunk has succeeded. This bounds HTTP bodies, not the
-bridge's entire in-memory WAL catch-up range.
+The cursor advances only after every chunk has succeeded. Catch-up reads at most 128 consecutive
+WAL sequences per window, with a cumulative 32 MiB raw object-byte budget per window. The reader
+checks both object metadata and streamed bytes; decoded memory and the manifest are not a strict
+32 MiB RSS bound. Large segments that cannot fit fail closed; they require a separately qualified
+streaming reader or operator recovery. Windows can reread overlapping segments. Every required WAL
+sequence (including maintenance entries that emit no ref event) must be present exactly once.
+A later window failure or cursor CAS conflict leaves the catch-up unacknowledged.
 Verify the signature with a constant-time compare before parsing.
 
-**Backfill contract (normative for consumers):** on any gap, read the WAL log from your last known seq
-(`walgit wal ls`) and treat each PUSH / REF_UPDATE entry's ref transaction as the missed events. The webhook is
-a latency optimization over polling the log; correctness never depends on it.
+**Backfill contract (normative for consumers):** on any gap, recover retained WAL or an authorized archival source from your last known seq.
+A checkpoint snapshot alone establishes current ref state, not the historical sequence of missed
+events. If history is irrecoverable, reconcile against an authoritative snapshot and explicitly
+record the historical gap and the approved baseline before changing the cursor. No automatic
+cursor reset or snapshot-to-history reconstruction is provided.
 
 ## The bridge
 
@@ -93,8 +100,9 @@ writers (any host, broker, CLI, import) ── manifest.pb CAS ──► bucket 
 
 `catch_up(repo)` = read `repos/<o>/<r>/events/cursor.json` → fresh manifest → log entries `(cursor, head_seq]` →
 `ref` events → webhook → CAS the cursor to `head_seq`. A webhook error leaves the cursor; the next wake-up replays
-the same range. A cold cursor starts at the oldest readable seq (`min_seq − 1`: everything still in the manifest's
-log window is published once; pre-seed the cursor to skip history). Every published event is also one structured
+the same range. A cold cursor starts at zero. If history is already folded, or the cursor is ahead of the head,
+catch-up fails without changing it. Reconciliation must explicitly establish a trusted baseline;
+do not pre-seed a cursor merely to bypass missing events. Every published event is also one structured
 log line (`event_type="ref"`). Metrics: `events_published_total{sink}`, `events_bridge_lag_entries{repo}`,
 `events_bridge_gap_total{repo}`, `events_bridge_sweep_found_total`; alert on lag growth, any gap, any sweep-found.
 
@@ -124,4 +132,4 @@ sweep_interval = "5m"
 1. Verify `X-Walgit-Signature` (if you set a secret), then parse the array.
 2. Dedup durably on `(repo, _walgit.seq, ref_name)` within a trusted forge instance; the delivery digest is not a substitute for per-event identity.
 3. Order by `_walgit.seq` within a repo; do not assume order across repos.
-4. On a gap alert from the bridge, backfill from `walgit wal ls <repo> --from <seq>`.
+4. On a gap alert, recover retained or archived WAL; if unavailable, require explicit reconciliation and baseline approval. A retry may report the same gap again.

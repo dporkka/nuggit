@@ -30,6 +30,9 @@ use walgit_store::{ObjectStoreExt, PutMode, StoreError};
 
 use crate::events::{self, RefEvent, Sink};
 
+#[path = "bridge_window.rs"]
+mod bridge_window;
+
 const CURSOR_KEY: &str = "events/cursor.json";
 
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
@@ -46,8 +49,8 @@ pub struct CatchUp {
     pub from_seq: u64,
     pub head_seq: u64,
     pub emitted: usize,
-    /// `[first, last]` seqs folded into a checkpoint before the bridge read
-    /// them: not emitted, counted — consumers backfill from the WAL.
+    /// Reserved for compatibility with older successful reports. A retention
+    /// gap now fails catch-up before cursor advancement instead.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gap: Option<[u64; 2]>,
 }
@@ -106,7 +109,7 @@ impl Bridge {
         let head = manifest.head_seq;
         // Entries below `min_seq` are folded into a checkpoint and no longer
         // in the manifest's log window; `min_seq - 1` is the newest seq we
-        // can treat as "already published" when starting cold.
+        // can read after. A cold cursor must not imply prior acknowledgement.
         let readable_from = manifest.min_seq.saturating_sub(1);
         let store = handle.store();
 
@@ -117,16 +120,15 @@ impl Bridge {
             }
             None => (None, None),
         };
-        let mut from = cursor.unwrap_or(readable_from);
-        let mut gap = None;
+        let from = cursor.unwrap_or(0);
         if from < readable_from {
-            gap = Some([from + 1, readable_from]);
             metrics::counter!("events_bridge_gap_total", "repo" => id.to_string())
                 .increment(readable_from - from);
             tracing::warn!(repo = %id, first = from + 1, last = readable_from,
-                "events bridge: entries folded into a checkpoint before they were published; consumers backfill from the WAL");
-            from = readable_from;
+                "events bridge: retention gap; cursor frozen pending explicit reconciliation");
         }
+        let from = bridge_window::validated_cursor(cursor, manifest.min_seq, head)
+            .map_err(|e| anyhow::anyhow!(e))?;
         metrics::gauge!("events_bridge_lag_entries", "repo" => id.to_string())
             .set((head - from) as f64);
         let mut report = CatchUp {
@@ -134,17 +136,26 @@ impl Bridge {
             from_seq: from,
             head_seq: head,
             emitted: 0,
-            gap,
+            gap: None,
         };
 
-        if head > from {
-            let entries = handle.read_log(from + 1, Some(head)).await?;
+        let mut next = from;
+        while let Some((first, last)) = bridge_window::next_window(next, head) {
+            let entries = handle
+                .read_log_bounded(first, last, bridge_window::WINDOW_BYTES)
+                .await?;
+            bridge_window::validate_coverage(first, last, entries.iter().map(|entry| entry.seq))
+                .map_err(|e| anyhow::anyhow!(e))?;
             let mut batch = Vec::new();
             events::refs_from_entries(id, &entries, &mut batch);
-            // A failing sink returns here: cursor untouched, retried on the
-            // next wake-up.
+            // Failure or incomplete retained coverage leaves the durable
+            // cursor untouched, including after prior successful windows.
             self.publish(&batch).await?;
-            report.emitted = batch.len();
+            report.emitted = report
+                .emitted
+                .checked_add(batch.len())
+                .context("event count overflow")?;
+            next = last;
         }
 
         if cursor != Some(head) {
@@ -158,10 +169,10 @@ impl Bridge {
             };
             match store.put_bytes(CURSOR_KEY, body, mode).await {
                 Ok(_) => {}
-                // Another bridge instance advanced it: our emission was a
-                // duplicate (dedup key), theirs stands.
+                // A conflicting writer is not proof that it acknowledged
+                // this exact range. Fail closed and retry from stored state.
                 Err(StoreError::PreconditionFailed { .. }) => {
-                    tracing::warn!(repo = %id, "events bridge: cursor CAS lost (two bridges?)")
+                    anyhow::bail!("events bridge: cursor CAS lost; retry from durable cursor")
                 }
                 Err(e) => return Err(e.into()),
             }
