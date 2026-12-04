@@ -13,6 +13,17 @@ pub(crate) async fn read_log_impl(
     from_seq: u64,
     to_seq: Option<u64>,
 ) -> Result<Vec<LogEntry>, WalError> {
+    read_log_with_budget(handle, from_seq, to_seq, None).await
+}
+
+/// Read the same committed log range with an explicit cumulative object-byte
+/// budget. No allocation is sized from untrusted object metadata.
+pub(crate) async fn read_log_with_budget(
+    handle: &RepoHandle,
+    from_seq: u64,
+    to_seq: Option<u64>,
+    mut remaining: Option<usize>,
+) -> Result<Vec<LogEntry>, WalError> {
     // Reading the log needs a *fresh manifest*, not a synced local copy: do a
     // lock-free conditional GET and use whichever manifest is newer. Taking
     // the repo's write lock here would deadlock callers that hold a read
@@ -40,9 +51,28 @@ pub(crate) async fn read_log_impl(
     for seg in &segments {
         let res = handle.store.get(&seg.key, GetOptions::default()).await?;
         let bytes = match res {
-            GetResult::Object { meta, body } => {
-                walgit_store::util::collect(body, meta.size as usize).await?
-            }
+            GetResult::Object { meta, body } => match remaining.as_mut() {
+                None => walgit_store::util::collect(body, meta.size as usize).await?,
+                Some(left) => {
+                    use futures::StreamExt;
+                    if meta.size > *left as u64 {
+                        return Err(WalError::Invalid("WAL window byte budget exceeded".into()));
+                    }
+                    let mut body = body;
+                    let mut bytes = bytes::BytesMut::new();
+                    while let Some(chunk) = body.next().await {
+                        let chunk = chunk?;
+                        if chunk.len() > *left {
+                            return Err(WalError::Invalid(
+                                "WAL window byte budget exceeded".into(),
+                            ));
+                        }
+                        *left -= chunk.len();
+                        bytes.extend_from_slice(&chunk);
+                    }
+                    bytes.freeze()
+                }
+            },
             GetResult::NotModified { .. } => continue,
         };
 
