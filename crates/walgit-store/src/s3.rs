@@ -66,6 +66,17 @@ pub struct S3Store {
     multipart_part_size: u64,
 }
 
+// A separate builder makes the production streaming transport testable
+// against a real loopback server without waiting for the production deadline.
+fn streaming_http(read_idle: Duration) -> anyhow::Result<reqwest::Client> {
+    // Idle deadline, not a total transfer deadline: healthy multi-GB
+    // downloads may take minutes. Match the GCS read idle bound.
+    Ok(reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .read_timeout(read_idle)
+        .build()?)
+}
+
 impl S3Store {
     /// Build a store from `walgit-config::StoreConfig`.
     ///
@@ -94,7 +105,7 @@ impl S3Store {
         }
 
         let client = S3Client::from_conf(s3_config.build());
-        let http = reqwest::Client::builder().build()?;
+        let http = streaming_http(Duration::from_secs(60))?;
 
         Ok(S3Store {
             client,
@@ -904,3 +915,66 @@ impl S3Store {
 // 8. ETags: quoted, MD5 for single-PUT, compound for multipart. Quotes
 //    stripped consistently in our Version.
 // 9. force_path_style: required for rustfs local dev.
+
+#[cfg(test)]
+mod streaming_deadline_tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    // The peer deliberately keeps the connection open without further bytes.
+    // A oneshot releases it on both success and assertion unwind.
+    async fn stalled_peer(partial_body: bool) -> (String, tokio::sync::oneshot::Sender<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/pack", listener.local_addr().unwrap());
+        let (release, wait) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0u8; 4096];
+            let _ = socket.read(&mut request).await.unwrap();
+            if partial_body {
+                socket
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nETag: \"fixture\"\r\n\r\na",
+                    )
+                    .await
+                    .unwrap();
+                socket.flush().await.unwrap();
+            }
+            let _ = wait.await;
+        });
+        (url, release)
+    }
+
+    #[tokio::test]
+    async fn streaming_get_stalled_headers_have_idle_deadline() {
+        let (url, _release) = stalled_peer(false).await;
+        let http = streaming_http(Duration::from_millis(100)).unwrap();
+        let error = tokio::time::timeout(Duration::from_secs(3), http.get(url).send())
+            .await
+            .expect("S3 transport did not enforce the header deadline")
+            .expect_err("stalled peer returned headers");
+        assert!(error.is_timeout(), "unexpected transport error: {error}");
+    }
+
+    #[tokio::test]
+    async fn streaming_get_stalled_body_has_retryable_idle_deadline() {
+        let (url, _release) = stalled_peer(true).await;
+        let http = streaming_http(Duration::from_millis(100)).unwrap();
+        let response = tokio::time::timeout(Duration::from_secs(3), http.get(url).send())
+            .await
+            .unwrap()
+            .unwrap();
+        let GetResult::Object { mut body, .. } =
+            S3Store::get_result_from_response("pack", response).unwrap()
+        else {
+            panic!("expected streamed object")
+        };
+        assert_eq!(body.next().await.unwrap().unwrap().as_ref(), b"a");
+        let error = tokio::time::timeout(Duration::from_secs(3), body.next())
+            .await
+            .expect("S3 transport did not enforce the body idle deadline")
+            .expect("unexpected EOF")
+            .expect_err("stalled body yielded bytes");
+        assert!(matches!(error, StoreError::Retryable(_)), "{error}");
+    }
+}
