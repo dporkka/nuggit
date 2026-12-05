@@ -327,6 +327,15 @@ fn nonzero(n: u64) -> Option<u64> {
     (n > 0).then_some(n)
 }
 
+#[cfg(test)]
+type StripeWriteHook =
+    std::sync::Arc<dyn Fn(&std::fs::File, &[u8], u64) -> std::io::Result<()> + Send + Sync>;
+
+#[cfg(test)]
+tokio::task_local! {
+    static STRIPE_WRITE_HOOK: StripeWriteHook;
+}
+
 pub(crate) async fn download_object(
     store: &Prefixed,
     key: &str,
@@ -421,9 +430,17 @@ pub(crate) async fn download_object(
                 )));
             }
             let n = bytes.len() as u64;
-            tokio::task::spawn_blocking(move || file.write_all_at(&bytes, start))
-                .await
-                .map_err(|e| WalError::Corrupt(format!("write task failed: {e}")))??;
+            #[cfg(test)]
+            let hook = STRIPE_WRITE_HOOK.try_with(Clone::clone).ok();
+            tokio::task::spawn_blocking(move || {
+                #[cfg(test)]
+                if let Some(hook) = hook {
+                    return hook(&file, &bytes, start);
+                }
+                file.write_all_at(&bytes, start)
+            })
+            .await
+            .map_err(|e| WalError::Corrupt(format!("write task failed: {e}")))??;
             report(n);
             Ok::<(), WalError>(())
         }
@@ -1136,42 +1153,81 @@ mod download_tests {
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn striped_cancel_preserves_destination_and_retry() {
-        use std::time::Duration;
-        use walgit_store::fault::FaultStore;
+        use std::{
+            os::unix::fs::FileExt,
+            sync::{Arc, Mutex, mpsc},
+            time::Duration,
+        };
         let size = 33 * 1024 * 1024;
-        let data = vec![0x41; size];
+        let old = vec![0x41; size];
+        let new = vec![0x42; size];
         let store = MemoryStore::shared();
         store
-            .put_bytes("p/big.pack", data.clone(), PutMode::Create)
+            .put_bytes("p/big.pack", old, PutMode::Create)
             .await
             .unwrap();
-        let fault = FaultStore::new(store, "stripe-cancel", 42);
-        let prefixed = Prefixed::new(fault.clone(), "p/");
+        let prefixed = Prefixed::new(store.clone(), "p/");
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("big.pack");
         std::fs::write(&path, b"previous valid destination").unwrap();
-        let (entered, _release) = fault.gate_next_get("big.pack");
+        let (entered, wait_entered) = tokio::sync::oneshot::channel();
+        let (release, wait_release) = mpsc::channel();
+        let (finished, wait_finished) = tokio::sync::oneshot::channel();
+        let barrier = Mutex::new(Some((entered, wait_release, finished)));
+        let hook: super::StripeWriteHook = Arc::new(move |file, bytes, start| {
+            // Claim precisely one blocking stripe (do not hold the mutex while waiting).
+            let gate = barrier.lock().unwrap().take();
+            if let Some((entered, release, finished)) = gate {
+                entered.send(()).unwrap();
+                release.recv_timeout(Duration::from_secs(10)).unwrap();
+                let result = file.write_all_at(bytes, start);
+                let _ = finished.send(());
+                result
+            } else {
+                file.write_all_at(bytes, start)
+            }
+        });
         let task_path = path.clone();
         let task_store = prefixed.clone();
         let owner = tokio::spawn(async move {
-            download_object(&task_store, "big.pack", &task_path, Some(size as u64), None).await
+            super::STRIPE_WRITE_HOOK
+                .scope(
+                    hook,
+                    download_object(&task_store, "big.pack", &task_path, Some(size as u64), None),
+                )
+                .await
         });
-        tokio::time::timeout(Duration::from_secs(5), entered)
+        tokio::time::timeout(Duration::from_secs(5), wait_entered)
             .await
             .unwrap()
             .unwrap();
         owner.abort();
         assert!(owner.await.unwrap_err().is_cancelled());
-        assert!(
-            std::fs::read(&path).unwrap() == b"previous valid destination",
-            "cancelled download overwrote existing destination"
-        );
-        download_object(&prefixed, "big.pack", &path, Some(size as u64), None)
+        let previous_ok = std::fs::read(&path).unwrap() == b"previous valid destination";
+        store
+            .put_bytes("p/big.pack", new.clone(), PutMode::Overwrite)
             .await
             .unwrap();
-        assert!(std::fs::read(&path).unwrap() == data, "retry bytes differ");
+        let retry = download_object(&prefixed, "big.pack", &path, Some(size as u64), None).await;
+        let retry_ok = std::fs::read(&path).unwrap() == new;
+        // Always allow the original blocking write to finish before asserting.
+        release.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), wait_finished)
+            .await
+            .unwrap()
+            .unwrap();
+        retry.unwrap();
+        assert!(
+            previous_ok,
+            "cancelled download overwrote existing destination"
+        );
+        assert!(retry_ok, "retry bytes differ before old write completes");
+        assert!(
+            std::fs::read(&path).unwrap() == new,
+            "late old write corrupted retry"
+        );
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 

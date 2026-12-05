@@ -1,7 +1,5 @@
 //! Checkpoint writing and store GC.
 
-use std::sync::Arc;
-
 use prost::Message;
 use walgit_proto::keys;
 use walgit_proto::time;
@@ -120,6 +118,8 @@ async fn write_checkpoint_inner(handle: &RepoHandle) -> Result<CheckpointRef, Wa
 
     // Sync to get current state (refs only; packs are taken from the manifest).
     handle.sync_impl_level(crate::sync::SyncLevel::Refs).await?;
+    // Capture refs and manifest from the same local synchronization epoch.
+    let snapshot_guard = handle.sync_mutex.lock().await;
     let manifest = handle.manifest.read().clone();
 
     // If checkpoint already at head, return it (idempotent)
@@ -184,6 +184,7 @@ async fn write_checkpoint_inner(handle: &RepoHandle) -> Result<CheckpointRef, Wa
     };
     let cp_key = keys::checkpoint_key(seq);
     let cp_bytes = checkpoint.encode_to_vec();
+    drop(snapshot_guard);
 
     // Round 1: both immutable objects in parallel. Keyed by seq and deterministic for a given
     // state, so a writer that dies here leaves garbage, never a hazard (sim
@@ -223,7 +224,7 @@ async fn write_checkpoint_inner(handle: &RepoHandle) -> Result<CheckpointRef, Wa
 
         // If checkpoint already at or past head, done
         if let Some(ref cp) = current_manifest.checkpoint {
-            if cp.seq >= current_manifest.head_seq {
+            if cp.seq >= seq {
                 return Ok(cp.clone());
             }
         }
@@ -246,19 +247,7 @@ async fn write_checkpoint_inner(handle: &RepoHandle) -> Result<CheckpointRef, Wa
         .await
         {
             Ok(meta) => {
-                *handle.manifest.write() = Arc::new(updated.clone());
-                *handle.manifest_version.lock() = Some(meta.version.clone());
-                {
-                    let mut state = handle.state.lock();
-                    state.manifest_version = Some(meta.version.as_str().to_string());
-                    state.applied_seq = updated.head_seq;
-                    let ready = state.packs_ready();
-                    state.revision = updated.revision;
-                    if ready {
-                        state.packs_revision = updated.revision;
-                    }
-                }
-                crate::state::save_state(handle.local.path(), &handle.state.lock().clone())?;
+                crate::publish::recover_landed_manifest(handle, &updated, &meta.version).await;
                 return Ok(cp_ref);
             }
             Err(StoreError::PreconditionFailed { .. }) => {
@@ -270,7 +259,21 @@ async fn write_checkpoint_inner(handle: &RepoHandle) -> Result<CheckpointRef, Wa
                 handle.sync_impl_level(crate::sync::SyncLevel::Refs).await?;
                 continue;
             }
-            Err(e) => return Err(WalError::Store(e)),
+            Err(e) => {
+                // A checkpoint at or beyond the requested sequence satisfies
+                // the idempotent operation, even if its acknowledgement was lost.
+                if let Ok(Some((meta, fresh))) =
+                    crate::store_proto::get_manifest(&handle.store).await
+                {
+                    if let Some(cp) = fresh.checkpoint.clone().filter(|cp| cp.seq >= seq) {
+                        crate::publish::recover_landed_manifest(handle, &fresh, &meta.version)
+                            .await;
+                        return Ok(cp);
+                    }
+                }
+                handle.last_freshness.lock().take();
+                return Err(WalError::Store(e));
+            }
         }
     }
 }
