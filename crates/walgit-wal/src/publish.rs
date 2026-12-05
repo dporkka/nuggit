@@ -330,7 +330,18 @@ pub(crate) async fn publish_policy_impl(
                 return Ok(revision);
             }
             Err(StoreError::PreconditionFailed { .. }) => continue,
-            Err(e) => return Err(e.into()),
+            Err(e) => {
+                if let Ok(Some((meta, fresh))) =
+                    crate::store_proto::get_manifest(&handle.store).await
+                {
+                    if fresh == manifest {
+                        recover_landed_manifest(handle, &fresh, &meta.version).await;
+                        return Ok(revision);
+                    }
+                }
+                handle.last_freshness.lock().take();
+                return Err(e.into());
+            }
         }
     }
     Err(WalError::Retry {
@@ -440,7 +451,7 @@ pub(crate) async fn cas_landed(
 // all of it, never just our own transaction, before advertising its version.
 // The WAL commit is durable even when local reconciliation fails; in that
 // case leave the serving version unknown so the next sync repairs the copy.
-async fn recover_landed_manifest(
+pub(crate) async fn recover_landed_manifest(
     handle: &RepoHandle,
     manifest: &Manifest,
     version: &walgit_store::Version,
@@ -885,51 +896,64 @@ async fn process_batch(handle: &RepoHandle, batch: Vec<PublishRequest>) -> Resul
                         handle.sync_mutex.lock(),
                     )
                     .await;
-                    for &idx in &valid_indices {
-                        if let Err(e) = handle.local.apply_ref_txn(&batch[idx].txn, false) {
-                            tracing::warn!(repo = %handle.id, seq = last_seq, error = %e, "published (CAS ok), but applying the ref txn to the local copy failed; the next sync replays it");
-                            metrics::counter!("walgit_publish_local_apply_failed_total")
-                                .increment(1);
-                            local_ok = false;
-                            break;
-                        }
-                    }
-                    if local_ok && let Err(e) = handle.local.refresh_async().await {
-                        tracing::warn!(repo = %handle.id, seq = last_seq, error = %e, "published (CAS ok), but refreshing the local copy failed; the next sync repairs it");
-                        local_ok = false;
-                    }
-                    // Test hook: widen the gap between the two local-commit steps (harmless in this order
-                    // and under this lock; the poison window with the steps reversed and no lock).
-                    if let Some(ms) = std::env::var("WALGIT_TEST_PUBLISH_GAP_MS")
-                        .ok()
-                        .and_then(|v| v.parse::<u64>().ok())
-                    {
-                        tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
-                    }
-                    if local_ok {
-                        *handle.manifest.write() = Arc::new(committed.clone());
-                        *handle.manifest_version.lock() = Some(version.clone());
+                    let current = handle.manifest();
+                    // A sync can observe this commit (or a newer one) while the
+                    // backend's successful response is still in flight.
+                    if current.revision >= committed.revision {
+                        if (current.revision == committed.revision
+                            && current.as_ref() != &committed)
+                            || handle.applied_seq() < last_seq
                         {
-                            let mut state = handle.state.lock();
-                            state.manifest_version = Some(version.as_str().to_string());
-                            state.applied_seq = last_seq;
-                            let ready = state.packs_ready();
-                            state.revision = committed.revision;
-                            if ready {
-                                state.packs_revision = committed.revision;
-                            }
-                        }
-                        if let Err(e) = crate::state::save_state(
-                            handle.local.path(),
-                            &handle.state.lock().clone(),
-                        ) {
-                            tracing::warn!(repo = %handle.id, error = %e, "published (CAS ok), but saving local state failed; the next sync repairs it");
+                            handle.manifest_version.lock().take();
+                            handle.last_freshness.lock().take();
                         }
                     } else {
-                        // Forget the known version so the next sync performs an unconditional GET and
-                        // replays from the last applied seq.
-                        handle.manifest_version.lock().take();
-                        handle.last_freshness.lock().take();
+                        for &idx in &valid_indices {
+                            if let Err(e) = handle.local.apply_ref_txn(&batch[idx].txn, false) {
+                                tracing::warn!(repo = %handle.id, seq = last_seq, error = %e, "published (CAS ok), but applying the ref txn to the local copy failed; the next sync replays it");
+                                metrics::counter!("walgit_publish_local_apply_failed_total")
+                                    .increment(1);
+                                local_ok = false;
+                                break;
+                            }
+                        }
+                        if local_ok && let Err(e) = handle.local.refresh_async().await {
+                            tracing::warn!(repo = %handle.id, seq = last_seq, error = %e, "published (CAS ok), but refreshing the local copy failed; the next sync repairs it");
+                            local_ok = false;
+                        }
+                        // Test hook: widen the gap between the two local-commit steps (harmless in this order
+                        // and under this lock; the poison window with the steps reversed and no lock).
+                        if let Some(ms) = std::env::var("WALGIT_TEST_PUBLISH_GAP_MS")
+                            .ok()
+                            .and_then(|v| v.parse::<u64>().ok())
+                        {
+                            tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+                        }
+                        if local_ok {
+                            *handle.manifest.write() = Arc::new(committed.clone());
+                            *handle.manifest_version.lock() = Some(version.clone());
+                            {
+                                let mut state = handle.state.lock();
+                                state.manifest_version = Some(version.as_str().to_string());
+                                state.applied_seq = last_seq;
+                                let ready = state.packs_ready();
+                                state.revision = committed.revision;
+                                if ready {
+                                    state.packs_revision = committed.revision;
+                                }
+                            }
+                            if let Err(e) = crate::state::save_state(
+                                handle.local.path(),
+                                &handle.state.lock().clone(),
+                            ) {
+                                tracing::warn!(repo = %handle.id, error = %e, "published (CAS ok), but saving local state failed; the next sync repairs it");
+                            }
+                        } else {
+                            // Forget the known version so the next sync performs an unconditional GET and
+                            // replays from the last applied seq.
+                            handle.manifest_version.lock().take();
+                            handle.last_freshness.lock().take();
+                        }
                     }
                 }
                 sweep_burned(&handle.store, &slot)
@@ -1216,28 +1240,8 @@ pub(crate) async fn publish_compact_impl(
         };
         match committed {
             Some((committed, version)) => {
-                *handle.manifest.write() = Arc::new(committed.clone());
-                *handle.manifest_version.lock() = Some(version.clone());
+                recover_landed_manifest(handle, &committed, &version).await;
                 note_entry_time(handle, seq, &entry_time);
-                {
-                    let mut state = handle.state.lock();
-                    state.manifest_version = Some(version.as_str().to_string());
-                    state.applied_seq = seq;
-                    // The publisher's own superseded packs are removed by the next pack sync like
-                    // everyone else's (a scratch-copy base rebuild leaves them in the serving copy;
-                    // a geometric fold already deleted them — the removal is then a no-op).
-                    for s in &supersedes_hex {
-                        if !state.pending_pack_removals.contains(s) {
-                            state.pending_pack_removals.push(s.clone());
-                        }
-                    }
-                    let ready = state.packs_ready();
-                    state.revision = committed.revision;
-                    if ready {
-                        state.packs_revision = committed.revision;
-                    }
-                }
-                crate::state::save_state(handle.local.path(), &handle.state.lock().clone())?;
                 sweep_burned(&handle.store, &slot).await;
                 return Ok(seq);
             }
@@ -1329,14 +1333,7 @@ pub(crate) async fn annotate_pack_impl(
 
         match cas_manifest(handle, &current, known_version.as_ref(), &updated).await {
             Ok(meta) => {
-                *handle.manifest.write() = Arc::new(updated.clone());
-                *handle.manifest_version.lock() = Some(meta.version.clone());
-                {
-                    let mut state = handle.state.lock();
-                    state.manifest_version = Some(meta.version.as_str().to_string());
-                    state.revision = updated.revision;
-                }
-                crate::state::save_state(handle.local.path(), &handle.state.lock().clone())?;
+                recover_landed_manifest(handle, &updated, &meta.version).await;
                 return Ok(pack_ref);
             }
             Err(StoreError::PreconditionFailed { .. }) => {
@@ -1346,7 +1343,18 @@ pub(crate) async fn annotate_pack_impl(
                 }
                 handle.sync_impl_level(crate::sync::SyncLevel::Refs).await?;
             }
-            Err(e) => return Err(WalError::Store(e)),
+            Err(e) => {
+                if let Ok(Some((meta, fresh))) =
+                    crate::store_proto::get_manifest(&handle.store).await
+                {
+                    if fresh == updated {
+                        recover_landed_manifest(handle, &fresh, &meta.version).await;
+                        return Ok(pack_ref);
+                    }
+                }
+                handle.last_freshness.lock().take();
+                return Err(WalError::Store(e));
+            }
         }
     }
 }
@@ -1468,19 +1476,10 @@ pub(crate) async fn publish_settings_impl(
         updated.revision += 1;
         match cas_manifest(handle, &manifest, known_version.as_ref(), &updated).await {
             Ok(meta) => {
-                *handle.manifest.write() = Arc::new(updated.clone());
-                *handle.manifest_version.lock() = Some(meta.version.clone());
+                recover_landed_manifest(handle, &updated, &meta.version).await;
                 note_entry_time(handle, seq, &entry_time);
-                {
-                    let mut state = handle.state.lock();
-                    state.manifest_version = Some(meta.version.as_str().to_string());
-                    state.applied_seq = seq;
-                    state.revision = updated.revision;
-                }
-                crate::state::save_state(handle.local.path(), &handle.state.lock().clone())?;
                 *handle.effective.lock() = None;
                 sweep_burned(&handle.store, &slot).await;
-                tracing::info!(repo = %handle.id, seq, revision, author, "settings published");
                 return Ok(revision);
             }
             Err(StoreError::PreconditionFailed { .. }) => {
@@ -1491,7 +1490,15 @@ pub(crate) async fn publish_settings_impl(
                 }
                 continue;
             }
-            Err(e) => return Err(WalError::Store(e)),
+            Err(e) => match cas_landed(&handle.store, &slot).await {
+                Ok(Some((fresh, version))) => {
+                    recover_landed_manifest(handle, &fresh, &version).await;
+                    *handle.effective.lock() = None;
+                    sweep_burned(&handle.store, &slot).await;
+                    return Ok(revision);
+                }
+                _ => return Err(WalError::Store(e)),
+            },
         }
     }
 }

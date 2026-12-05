@@ -306,6 +306,7 @@ struct ManifestGate {
     inner: walgit_store::DynStore,
     armed: std::sync::atomic::AtomicBool,
     lose_after_commit: std::sync::atomic::AtomicBool,
+    hold_success: std::sync::atomic::AtomicBool,
     entered: tokio::sync::Notify,
     resume: tokio::sync::Notify,
 }
@@ -345,6 +346,12 @@ impl walgit_store::ObjectStore for ManifestGate {
                     "fixture lost acknowledgement after committed conditional PUT"
                 )));
             }
+            if self.hold_success.load(std::sync::atomic::Ordering::SeqCst) {
+                let meta = self.inner.put(key, body, opts).await?;
+                self.entered.notify_one();
+                self.resume.notified().await;
+                return Ok(meta);
+            }
             self.entered.notify_one();
             self.resume.notified().await;
         }
@@ -381,6 +388,7 @@ async fn policy_revocation_wins_before_stale_ref_cas() -> TestResult {
         inner: store.clone(),
         armed: AtomicBool::new(false),
         lose_after_commit: AtomicBool::new(false),
+        hold_success: AtomicBool::new(false),
         entered: tokio::sync::Notify::new(),
         resume: tokio::sync::Notify::new(),
     });
@@ -439,6 +447,7 @@ fn gate_link(inner: walgit_store::DynStore) -> std::sync::Arc<ManifestGate> {
         inner,
         armed: std::sync::atomic::AtomicBool::new(false),
         lose_after_commit: std::sync::atomic::AtomicBool::new(false),
+        hold_success: std::sync::atomic::AtomicBool::new(false),
         entered: tokio::sync::Notify::new(),
         resume: tokio::sync::Notify::new(),
     })
@@ -868,7 +877,7 @@ async fn coherent_manifest_pair_avoids_redundant_get() -> TestResult {
     Ok(())
 }
 
-async fn lost_ack_with_concurrent_publish(store: walgit_store::DynStore) -> TestResult {
+async fn concurrent_publish_after_cas(store: walgit_store::DynStore, lose_ack: bool) -> TestResult {
     use std::sync::atomic::Ordering;
     use std::time::Duration;
     use walgit_store::{ObjectStoreExt, memory::MemoryStore};
@@ -884,7 +893,8 @@ async fn lost_ack_with_concurrent_publish(store: walgit_store::DynStore) -> Test
     let handle = writer.state.registry.open(&id).await?;
     git_in(&src, &["commit", "--allow-empty", "-m", "lost-ack"])?;
     let tip = git_in(&src, &["rev-parse", "HEAD"])?.trim().to_owned();
-    gate.lose_after_commit.store(true, Ordering::SeqCst);
+    gate.lose_after_commit.store(lose_ack, Ordering::SeqCst);
+    gate.hold_success.store(!lose_ack, Ordering::SeqCst);
     gate.armed.store(true, Ordering::SeqCst);
     let dir = src.dir.clone();
     let push = tokio::task::spawn_blocking(move || {
@@ -898,8 +908,14 @@ async fn lost_ack_with_concurrent_publish(store: walgit_store::DynStore) -> Test
     // the first publisher receives its ambiguous response.
     let second = other.repo_url("t", "lost-ack");
     let advance = git_in(&src, &["push", &second, "main:refs/heads/other"]);
+    let sync = if !lose_ack && advance.is_ok() {
+        handle.sync_refs().await.map(|guard| drop(guard))
+    } else {
+        Ok(())
+    };
     gate.resume.notify_one();
     advance?;
+    sync?;
     let outcome = tokio::time::timeout(Duration::from_secs(30), push).await???;
     assert!(
         outcome.status.success(),
@@ -943,7 +959,7 @@ async fn lost_ack_with_concurrent_publish(store: walgit_store::DynStore) -> Test
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 async fn ambiguous_cas_recovers_concurrent_manifest_and_refs() -> TestResult {
-    lost_ack_with_concurrent_publish(walgit_store::memory::MemoryStore::shared()).await
+    concurrent_publish_after_cas(walgit_store::memory::MemoryStore::shared(), true).await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
@@ -951,5 +967,295 @@ async fn ambiguous_cas_recovers_concurrent_manifest_and_refs() -> TestResult {
 async fn actual_s3_ambiguous_cas_recovers_concurrent_manifest_and_refs() -> TestResult {
     let store = local_s3_link(&format!("lost-ack-{}/", uuid::Uuid::new_v4().simple())).await?;
     assert_eq!(store.backend(), "s3");
-    lost_ack_with_concurrent_publish(store).await
+    concurrent_publish_after_cas(store, true).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn successful_cas_does_not_rollback_newer_local_sync() -> TestResult {
+    concurrent_publish_after_cas(walgit_store::memory::MemoryStore::shared(), false).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn delayed_checkpoint_cannot_regress_retention_floor() -> TestResult {
+    use std::{sync::atomic::Ordering, time::Duration};
+    use walgit_store::{ObjectStoreExt, memory::MemoryStore};
+    let store = MemoryStore::shared();
+    let gate = gate_link(store.clone());
+    let writer = Server::start_with_link(MemoryStore::shared(), gate.clone(), isolated_cfg).await?;
+    let other = Server::start_with_link(MemoryStore::shared(), store.clone(), isolated_cfg).await?;
+    writer.put_repo("t", "cp-race").await?;
+    let src = TestRepo::synthetic(1, 1)?;
+    git_in(&src, &["branch", "-M", "main"])?;
+    git_in(&src, &["push", &writer.repo_url("t", "cp-race"), "main"])?;
+    let id = walgit_git::RepoId::new("t", "cp-race")?;
+    let handle = writer.state.registry.open(&id).await?;
+    gate.armed.store(true, Ordering::SeqCst);
+    let pending = tokio::spawn(async move { handle.write_checkpoint().await });
+    tokio::time::timeout(Duration::from_secs(15), gate.entered.notified()).await?;
+    let result: TestResult = async {
+        let url = other.repo_url("t", "cp-race");
+        git_in(&src, &["commit", "--allow-empty", "-m", "second"])?;
+        git_in(&src, &["push", &url, "main"])?;
+        let h = other.state.registry.open(&id).await?;
+        let cp = h.write_checkpoint().await?;
+        assert_eq!(cp.seq, 2);
+        git_in(&src, &["commit", "--allow-empty", "-m", "third"])?;
+        git_in(&src, &["push", &url, "main"])?;
+        Ok(())
+    }
+    .await;
+    gate.resume.notify_one();
+    result?;
+    let cp = tokio::time::timeout(Duration::from_secs(20), pending).await???;
+    let (_, bytes) = store
+        .get_bytes("repos/t/cp-race/manifest.pb")
+        .await?
+        .context("manifest")?;
+    let manifest = walgit_proto::manifest::decode(&bytes)?;
+    assert!(cp.seq >= 2, "checkpoint operation regressed to {}", cp.seq);
+    assert!(manifest.checkpoint.as_ref().unwrap().seq >= 2);
+    assert!(manifest.min_seq >= 3);
+    let cold = Server::start_with_link(MemoryStore::shared(), store, isolated_cfg).await?;
+    let clone = tempfile::tempdir()?;
+    git_in(
+        clone.path(),
+        &[
+            "clone",
+            "--branch",
+            "main",
+            &cold.repo_url("t", "cp-race"),
+            ".",
+        ],
+    )?;
+    git_in(clone.path(), &["fsck", "--full"])?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn settings_lost_ack_is_reconciled() -> TestResult {
+    use std::{sync::atomic::Ordering, time::Duration};
+    use walgit_store::memory::MemoryStore;
+    let store = MemoryStore::shared();
+    let gate = gate_link(store.clone());
+    let writer = Server::start_with_link(MemoryStore::shared(), gate.clone(), isolated_cfg).await?;
+    writer.put_repo("t", "settings-ack").await?;
+    let id = walgit_git::RepoId::new("t", "settings-ack")?;
+    let handle = writer.state.registry.open(&id).await?;
+    gate.lose_after_commit.store(true, Ordering::SeqCst);
+    gate.armed.store(true, Ordering::SeqCst);
+    let h = handle.clone();
+    let publish =
+        tokio::spawn(async move { h.publish_settings("", "fixture", "clear settings").await });
+    tokio::time::timeout(Duration::from_secs(15), gate.entered.notified()).await?;
+    gate.resume.notify_one();
+    let revision = tokio::time::timeout(Duration::from_secs(20), publish).await???;
+    assert_eq!(revision, 1);
+    assert_eq!(handle.settings().unwrap().revision, 1);
+    assert_eq!(handle.applied_seq(), 1);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+#[ignore = "requires disposable loopback S3 fixture and Python 3"]
+async fn actual_s3_wire_lost_conditional_response_recovers_push() -> TestResult {
+    use std::time::Duration;
+    use walgit_store::{ObjectStoreExt, memory::MemoryStore};
+    struct Proxy(std::process::Child);
+    impl Drop for Proxy {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let endpoint = std::env::var("NUGGIT_TEST_S3_ENDPOINT")?;
+    // Validate and open the direct fixture before starting the proxy.
+    let prefix = format!("wire-ack-{}/", uuid::Uuid::new_v4().simple());
+    let truth = local_s3_link(&prefix).await?;
+    let dir = tempfile::tempdir()?;
+    let script =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixture_wire_proxy.py");
+    let _proxy = Proxy(
+        Command::new("python3")
+            .arg(script)
+            .arg(&endpoint)
+            .arg(dir.path())
+            .spawn()?,
+    );
+    let proxied = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Ok(url) = std::fs::read_to_string(dir.path().join("endpoint")) {
+                if url.starts_with("http://127.0.0.1:")
+                    && url.rsplit(':').next().unwrap().parse::<u16>().is_ok()
+                {
+                    break url;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await?;
+    let cfg = walgit_config::StoreConfig {
+        backend: walgit_config::StoreBackend::S3,
+        bucket: "nuggit-p0-test".into(),
+        s3: walgit_config::S3Config {
+            endpoint: proxied,
+            region: "us-east-1".into(),
+            access_key_env: "NUGGIT_TEST_S3_ACCESS_KEY".into(),
+            secret_key_env: "NUGGIT_TEST_S3_SECRET_KEY".into(),
+            force_path_style: true,
+        },
+        ..Default::default()
+    };
+    let link = std::sync::Arc::new(walgit_store::Prefixed::new(
+        std::sync::Arc::new(walgit_store::s3::S3Store::new(&cfg).await?),
+        prefix,
+    ));
+    let writer = Server::start_with_link(MemoryStore::shared(), link, isolated_cfg).await?;
+    writer.put_repo("t", "wire").await?;
+    let src = TestRepo::synthetic(1, 1)?;
+    git_in(&src, &["branch", "-M", "main"])?;
+    let url = writer.repo_url("t", "wire");
+    git_in(&src, &["push", &url, "main"])?;
+    git_in(&src, &["commit", "--allow-empty", "-m", "wire lost ack"])?;
+    let tip = git_in(&src, &["rev-parse", "HEAD"])?.trim().to_owned();
+    std::fs::write(dir.path().join("arm"), b"one conditional response")?;
+    git_in(&src, &["push", &url, "main"])?;
+    assert_eq!(std::fs::read_to_string(dir.path().join("dropped"))?, "200");
+    let (meta, bytes) = truth
+        .get_bytes("repos/t/wire/manifest.pb")
+        .await?
+        .context("manifest")?;
+    let manifest = walgit_proto::manifest::decode(&bytes)?;
+    assert_eq!(manifest.head_seq, 2);
+    let id = walgit_git::RepoId::new("t", "wire")?;
+    let handle = writer.state.registry.open(&id).await?;
+    assert_eq!(handle.applied_seq(), 2);
+    assert_eq!(handle.manifest_version(), Some(meta.version));
+    let cold = Server::start_with_link(MemoryStore::shared(), truth, isolated_cfg).await?;
+    assert!(
+        cold.ls_remote("t", "wire")
+            .await?
+            .contains(&format!("{tip}\trefs/heads/main"))
+    );
+    let clone = tempfile::tempdir()?;
+    git_in(
+        clone.path(),
+        &[
+            "clone",
+            "--branch",
+            "main",
+            &cold.repo_url("t", "wire"),
+            ".",
+        ],
+    )?;
+    git_in(clone.path(), &["fsck", "--full"])?;
+    eprintln!("WIRE_LOST_ACK backend=200 client_response_bytes=0 head=2 cold_fsck=true");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn ambiguous_compaction_and_metadata_mutations_reconcile() -> TestResult {
+    use std::{sync::atomic::Ordering, time::Duration};
+    use walgit_store::{ObjectStoreExt, memory::MemoryStore};
+    let store = MemoryStore::shared();
+    let gate = gate_link(store.clone());
+    let writer = Server::start_with_link(MemoryStore::shared(), gate.clone(), isolated_cfg).await?;
+    let other = Server::start_with_link(MemoryStore::shared(), store.clone(), isolated_cfg).await?;
+    writer.put_repo("t", "mutation-ack").await?;
+    let src = TestRepo::synthetic(1, 1)?;
+    git_in(&src, &["branch", "-M", "main"])?;
+    let url = writer.repo_url("t", "mutation-ack");
+    git_in(&src, &["push", &url, "main"])?;
+    git_in(&src, &["commit", "--allow-empty", "-m", "second"])?;
+    git_in(&src, &["push", &url, "main"])?;
+    let id = walgit_git::RepoId::new("t", "mutation-ack")?;
+    let handle = writer.state.registry.open(&id).await?;
+    gate.lose_after_commit.store(true, Ordering::SeqCst);
+    for operation in ["compaction", "policy", "annotation", "checkpoint"] {
+        let h = handle.clone();
+        let task = match operation {
+            "compaction" => {
+                drop(h.sync_full().await?);
+                let result = h
+                    .local()
+                    .repack(walgit_git::RepackOptions {
+                        mode: walgit_git::RepackMode::Full,
+                        write_bitmap: false,
+                        write_midx: false,
+                        keep: vec![],
+                    })
+                    .await?;
+                let pack = result.new_packs[0].clone();
+                gate.armed.store(true, Ordering::SeqCst);
+                tokio::spawn(
+                    async move { h.publish_compact(pack, result.removed, 2).await.map(|_| ()) },
+                )
+            }
+            "policy" => {
+                gate.armed.store(true, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    h.publish_policy(Some(PROTECT_MAIN.into()))
+                        .await
+                        .map(|_| ())
+                })
+            }
+            "annotation" => {
+                let checksum = h.manifest().packs[0].checksum.clone();
+                gate.armed.store(true, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    h.annotate_pack(&checksum, None, None, None)
+                        .await
+                        .map(|_| ())
+                })
+            }
+            "checkpoint" => {
+                gate.armed.store(true, Ordering::SeqCst);
+                tokio::spawn(async move { h.write_checkpoint().await.map(|_| ()) })
+            }
+            _ => unreachable!(),
+        };
+        tokio::time::timeout(Duration::from_secs(15), gate.entered.notified()).await?;
+        let concurrent = if operation == "compaction" {
+            git_in(
+                &src,
+                &[
+                    "push",
+                    &other.repo_url("t", "mutation-ack"),
+                    "main:refs/heads/other",
+                ],
+            )
+            .map(|_| ())
+        } else {
+            Ok(())
+        };
+        gate.resume.notify_one();
+        concurrent?;
+        tokio::time::timeout(Duration::from_secs(20), task).await???;
+        let (meta, raw) = store
+            .get_bytes("repos/t/mutation-ack/manifest.pb")
+            .await?
+            .context("manifest")?;
+        let truth = walgit_proto::manifest::decode(&raw)?;
+        assert_eq!(handle.applied_seq(), truth.head_seq, "{operation}");
+        assert_eq!(handle.manifest().as_ref(), &truth, "{operation}");
+        assert_eq!(handle.manifest_version(), Some(meta.version), "{operation}");
+        eprintln!(
+            "MUTATION_ACK {operation} head={} coherent=true",
+            truth.head_seq
+        );
+    }
+    let cold = Server::start_with_link(MemoryStore::shared(), store, isolated_cfg).await?;
+    let clone = tempfile::tempdir()?;
+    git_in(
+        clone.path(),
+        &[
+            "clone",
+            "--branch",
+            "main",
+            &cold.repo_url("t", "mutation-ack"),
+            ".",
+        ],
+    )?;
+    git_in(clone.path(), &["fsck", "--full"])?;
+    Ok(())
 }
