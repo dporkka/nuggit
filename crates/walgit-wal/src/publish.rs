@@ -229,35 +229,55 @@ pub(crate) async fn read_manifest_fresh(store: &Prefixed) -> Result<Option<Manif
     }
 }
 
-/// Confirm that the CAS version belongs to the exact manifest used to build
-/// the replacement. A cache update racing the two local reads must never
-/// overwrite a more recent policy (or any other committed manifest state).
+/// An exact witnessed body/version pair can go straight to backend CAS.
+/// If either independently sampled cache field differs from the witness,
+/// use the authoritative read fence. A stale witness is harmless because
+/// the storage precondition still checks the version at the write.
 pub(crate) async fn cas_manifest(
     handle: &RepoHandle,
     base: &Manifest,
     known: Option<&walgit_store::Version>,
-    body: Vec<u8>,
+    replacement: &Manifest,
 ) -> Result<walgit_store::ObjectMeta, StoreError> {
     use walgit_store::ObjectStoreExt;
-    let Some((meta, bytes)) = handle.store.get_bytes(keys::MANIFEST).await? else {
-        return Err(StoreError::NotFound {
-            key: keys::MANIFEST.into(),
-        });
+    let version = match known {
+        Some(v) if handle.has_cas_witness(base, v) => v.clone(),
+        _ => {
+            let Some((meta, bytes)) = handle.store.get_bytes(keys::MANIFEST).await? else {
+                return Err(StoreError::NotFound {
+                    key: keys::MANIFEST.into(),
+                });
+            };
+            let current = walgit_proto::manifest::decode(bytes.as_ref())
+                .map_err(|e| StoreError::other(anyhow::Error::new(e)))?;
+            if meta.version.as_str().is_empty() {
+                return Err(StoreError::other(anyhow::anyhow!(
+                    "manifest store returned an empty version"
+                )));
+            }
+            if known != Some(&meta.version) || &current != base {
+                handle.manifest_version.lock().take();
+                handle.last_freshness.lock().take();
+                return Err(StoreError::PreconditionFailed {
+                    key: keys::MANIFEST.into(),
+                    current: Some(meta.version),
+                });
+            }
+            meta.version
+        }
     };
-    let current = walgit_proto::manifest::decode(bytes.as_ref())
-        .map_err(|e| StoreError::other(anyhow::Error::new(e)))?;
-    if known != Some(&meta.version) || &current != base {
-        handle.manifest_version.lock().take();
-        handle.last_freshness.lock().take();
-        return Err(StoreError::PreconditionFailed {
-            key: keys::MANIFEST.into(),
-            current: Some(meta.version),
-        });
-    }
-    handle
+    let meta = handle
         .store
-        .put_bytes(keys::MANIFEST, body, PutMode::Update(meta.version))
-        .await
+        .put_bytes(
+            keys::MANIFEST,
+            walgit_proto::manifest::encode(replacement),
+            PutMode::Update(version),
+        )
+        .await?;
+    // Only a successful conditional write witnesses its exact submitted
+    // body. Ambiguous CAS/HEAD recovery intentionally does not populate this.
+    handle.remember_cas_witness(Arc::new(replacement.clone()), &meta.version);
+    Ok(meta)
 }
 
 /// Policy mutations deliberately do not advance the WAL sequence: ref event
@@ -769,9 +789,7 @@ async fn process_batch(handle: &RepoHandle, batch: Vec<PublishRequest>) -> Resul
         updated.revision += 1;
 
         // CAS manifest
-        let buf = walgit_proto::manifest::encode(&updated);
-
-        let cas = cas_manifest(handle, &manifest, known_version.as_ref(), buf)
+        let cas = cas_manifest(handle, &manifest, known_version.as_ref(), &updated)
             .instrument(span.clone())
             .await;
         // A non-412 error is ambiguous: the bucket may have applied the CAS and
@@ -1154,9 +1172,7 @@ pub(crate) async fn publish_compact_impl(
         updated.writer = writer.to_string();
         updated.revision += 1;
 
-        let buf = walgit_proto::manifest::encode(&updated);
-
-        let cas = cas_manifest(handle, &manifest, known_version.as_ref(), buf).await;
+        let cas = cas_manifest(handle, &manifest, known_version.as_ref(), &updated).await;
         let committed = match cas {
             Ok(meta) => Some((updated, meta.version)),
             Err(StoreError::PreconditionFailed { .. }) => None,
@@ -1290,14 +1306,7 @@ pub(crate) async fn annotate_pack_impl(
         updated.writer = writer.to_string();
         updated.revision += 1;
 
-        match cas_manifest(
-            handle,
-            &current,
-            known_version.as_ref(),
-            walgit_proto::manifest::encode(&updated),
-        )
-        .await
-        {
+        match cas_manifest(handle, &current, known_version.as_ref(), &updated).await {
             Ok(meta) => {
                 *handle.manifest.write() = Arc::new(updated.clone());
                 *handle.manifest_version.lock() = Some(meta.version.clone());
@@ -1436,9 +1445,7 @@ pub(crate) async fn publish_settings_impl(
         updated.updated_at = Some(time::now());
         updated.writer = writer.to_string();
         updated.revision += 1;
-        let buf = walgit_proto::manifest::encode(&updated);
-
-        match cas_manifest(handle, &manifest, known_version.as_ref(), buf).await {
+        match cas_manifest(handle, &manifest, known_version.as_ref(), &updated).await {
             Ok(meta) => {
                 *handle.manifest.write() = Arc::new(updated.clone());
                 *handle.manifest_version.lock() = Some(meta.version.clone());

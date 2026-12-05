@@ -809,3 +809,47 @@ async fn policy_revocation_survives_maintenance_cas_retries() -> TestResult {
     }
     Ok(())
 }
+
+/// Annotation with no new side files isolates one manifest publication:
+/// after the initial freshness GET a proven pair needs only a conditional PUT. A stale pair
+/// must still fail against the backend CAS, then retry on a fresh manifest.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn coherent_manifest_pair_avoids_redundant_get() -> TestResult {
+    use std::sync::atomic::Ordering;
+    use walgit_store::{fault::FaultStore, memory::MemoryStore};
+    let truth = MemoryStore::shared();
+    let link = FaultStore::new(truth.clone(), "manifest-pair", 19);
+    let cfg = |c: &mut walgit_config::Config| {
+        isolated_cfg(c);
+        c.git.commit_graph = false;
+        c.wal.prefetch_packs = false;
+    };
+    let writer = Server::start_with_link(truth.clone(), link.clone(), cfg).await?;
+    let admin = Server::start_with_store_and_tweak(truth, cfg).await?;
+    writer.put_repo("t", "cas-pair").await?;
+    let src = TestRepo::synthetic(1, 1)?;
+    git_in(&src, &["branch", "-M", "main"])?;
+    let url = writer.repo_url("t", "cas-pair");
+    git_in(&src, &["push", &url, "main"])?;
+    let id = walgit_git::RepoId::new("t", "cas-pair")?;
+    let handle = writer.state.registry.open(&id).await?;
+    drop(handle.sync().await?);
+    let checksum = handle.manifest().packs[0].checksum.clone();
+    let before = link.stats().ops.load(Ordering::SeqCst);
+    handle.annotate_pack(&checksum, None, None, None).await?;
+    let calls = link.stats().ops.load(Ordering::SeqCst) - before;
+    assert_eq!(
+        calls, 2,
+        "one initial freshness GET and one conditional PUT, no redundant GET"
+    );
+    let admin_handle = admin.state.registry.open(&id).await?;
+    let rev = admin_handle
+        .publish_policy(Some(PROTECT_MAIN.into()))
+        .await?;
+    // The stale cached pair cannot overwrite the newly committed policy.
+    handle.annotate_pack(&checksum, None, None, None).await?;
+    let policy = handle.policy_snapshot().await?.expect("policy retained");
+    assert_eq!(policy.revision, rev);
+    assert_eq!(policy.json.as_deref(), Some(PROTECT_MAIN));
+    Ok(())
+}

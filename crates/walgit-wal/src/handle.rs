@@ -58,6 +58,11 @@ pub struct RepoHandle {
     // Current manifest (last known). Short critical sections, no await.
     pub(crate) manifest: PLRwLock<Arc<Manifest>>,
     pub(crate) manifest_version: PLMutex<Option<Version>>,
+    // CAS witness is an atomic body/version pair obtained from one successful
+    // store GET or the exact body of an acknowledged conditional PUT.
+    // It never trusts the independently mutable serving cache or a HEAD
+    // following a lost response. A stale witness is safe: backend CAS rejects it.
+    cas_witness: PLMutex<Option<(Arc<Manifest>, Version)>>,
 
     // Persistent local state.
     pub(crate) state: PLMutex<RepoState>,
@@ -140,6 +145,11 @@ impl RepoHandle {
         blocks: Arc<BlockCache>,
     ) -> Self {
         let (progress, _) = tokio::sync::broadcast::channel(1024);
+        let manifest = Arc::new(manifest);
+        let cas_witness = version
+            .as_ref()
+            .filter(|v| !v.as_str().is_empty())
+            .map(|v| (manifest.clone(), v.clone()));
         RepoHandle {
             id,
             local,
@@ -148,8 +158,9 @@ impl RepoHandle {
             rw: TokioRwLock::new(()),
             sync_mutex: TokioMutex::new(()),
             pack_mutex: TokioMutex::new(()),
-            manifest: PLRwLock::new(Arc::new(manifest)),
+            manifest: PLRwLock::new(manifest),
             manifest_version: PLMutex::new(version),
+            cas_witness: PLMutex::new(cas_witness),
             state: PLMutex::new(state),
             last_freshness: PLMutex::new(None),
             last_access: PLMutex::new(Instant::now()),
@@ -356,6 +367,25 @@ impl RepoHandle {
 
     pub fn manifest_version(&self) -> Option<Version> {
         self.manifest_version.lock().clone()
+    }
+
+    /// Compare both values to the same independently witnessed storage object.
+    /// Never issue a CAS based on a version sampled separately from its body.
+    pub(crate) fn has_cas_witness(&self, base: &Manifest, version: &Version) -> bool {
+        !version.as_str().is_empty()
+            && self
+                .cas_witness
+                .lock()
+                .as_ref()
+                .is_some_and(|(body, token)| body.as_ref() == base && token == version)
+    }
+
+    pub(crate) fn remember_cas_witness(&self, body: Arc<Manifest>, version: &Version) {
+        *self.cas_witness.lock() = if version.as_str().is_empty() {
+            None
+        } else {
+            Some((body, version.clone()))
+        };
     }
 
     /// Last applied log entry sequence (local replay progress).
@@ -799,8 +829,15 @@ impl RepoHandle {
                     return Ok(());
                 }
                 if initialised && manifest.revision == cur.revision {
-                    // Same content under a version we did not record (a publish that learned the version
-                    // by HEAD): adopt the version so the next check is a 304, apply nothing.
+                    // Equal revision alone is not evidence of equal body.
+                    if manifest != *cur {
+                        self.manifest_version.lock().take();
+                        self.last_freshness.lock().take();
+                        return Err(WalError::Corrupt(
+                            "same manifest revision has different content".into(),
+                        ));
+                    }
+                    self.remember_cas_witness(cur, &meta_version);
                     *self.manifest_version.lock() = Some(meta_version);
                     self.update_freshness();
                     return Ok(());
@@ -809,7 +846,9 @@ impl RepoHandle {
                 let before = self.state.lock().applied_seq;
                 crate::sync::apply_delta(self, &manifest, &meta_version).await?;
                 span.record("entries_applied", manifest.head_seq.saturating_sub(before));
-                *self.manifest.write() = Arc::new(manifest);
+                let manifest = Arc::new(manifest);
+                self.remember_cas_witness(manifest.clone(), &meta_version);
+                *self.manifest.write() = manifest;
                 *self.manifest_version.lock() = Some(meta_version);
                 self.update_freshness();
             }
@@ -897,7 +936,9 @@ impl RepoHandle {
         // Reset state and re-materialize
         crate::sync::materialize_from_scratch(self, &manifest, &meta.version).await?;
 
-        *self.manifest.write() = Arc::new(manifest);
+        let manifest = Arc::new(manifest);
+        self.remember_cas_witness(manifest.clone(), &meta.version);
+        *self.manifest.write() = manifest;
         *self.manifest_version.lock() = Some(meta.version);
         self.last_freshness.lock().take();
 

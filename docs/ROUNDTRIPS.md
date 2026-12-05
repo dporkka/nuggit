@@ -112,3 +112,13 @@ segment GETs per window, and one conditional cursor PUT if advancing. It does
 not materialize local Git state. A missing segment referenced by the snapshot
 or a coverage/budget failure freezes the cursor. Segment GETs may repeat if one
 segment overlaps multiple windows; there is no per-window manifest refresh.
+
+
+### Conditional manifest publication witness
+The common CAS path reuses an atomic body/version witness acquired from a
+single successful store GET or the exact body of an acknowledged conditional
+PUT. Only when both the proposed base and version match that witness can the
+publisher omit the extra authoritative GET. A stale witness never bypasses
+the backend's conditional PUT. Mismatched or missing witnesses retain the
+authoritative GET fence; an ambiguous lost-response GET/HEAD pair is not
+a witness. Initial freshness checks and policy-revision checks remain.
