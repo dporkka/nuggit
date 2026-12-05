@@ -53,7 +53,7 @@ pub struct RepoHandle {
     /// *without* `sync_mutex`/`rw.write`, so a refs-level request is never
     /// stuck behind a multi-GB materialization (only removals take the write
     /// lock, briefly).
-    pub(crate) pack_mutex: TokioMutex<()>,
+    pub(crate) pack_mutex: Arc<TokioMutex<()>>,
 
     // Current manifest (last known). Short critical sections, no await.
     pub(crate) manifest: PLRwLock<Arc<Manifest>>,
@@ -157,7 +157,7 @@ impl RepoHandle {
             cfg,
             rw: TokioRwLock::new(()),
             sync_mutex: TokioMutex::new(()),
-            pack_mutex: TokioMutex::new(()),
+            pack_mutex: Arc::new(TokioMutex::new(())),
             manifest: PLRwLock::new(manifest),
             manifest_version: PLMutex::new(version),
             cas_witness: PLMutex::new(cas_witness),
@@ -637,16 +637,16 @@ impl RepoHandle {
         level: SyncLevel,
         _span: &tracing::Span,
     ) -> Result<(), WalError> {
-        if self.level_satisfied(level) {
-            return Ok(());
-        }
-        // A second caller of a running materialize waits here: the task join, measured.
-        let _pack_guard = crate::lockwait::timed(
+        // Acquire the lock even when the recorded pack revision looks ready:
+        // the worker may still be refreshing its local repository or finishing
+        // the task record. Transfer an owned guard to the bulk worker, not the
+        // request that happens to await it.
+        let pack_guard = crate::lockwait::timed(
             "pack_mutex",
             &self.id,
             self.cfg.telemetry.lock_wait_warn,
-            || self.pack_mutex.try_lock().ok(),
-            self.pack_mutex.lock(),
+            || self.pack_mutex.clone().try_lock_owned().ok(),
+            self.pack_mutex.clone().lock_owned(),
         )
         .await;
         if self.level_satisfied(level) {
@@ -654,46 +654,48 @@ impl RepoHandle {
         }
         let manifest = self.manifest();
         self.check_fits(&manifest, level)?;
+        if let Some(arc) = self.self_arc.get().cloned() {
+            crate::sync::on_bulk_runtime(async move {
+                let _pack_guard = pack_guard;
+                arc.materialize_locked(&manifest, level).await
+            })
+            .await
+        } else {
+            let _pack_guard = pack_guard;
+            self.materialize_locked(&manifest, level).await
+        }
+    }
+
+    /// The worker owns the lock, task record, and reporter until all work
+    /// completes. A dropped request receiver does not cancel this operation.
+    async fn materialize_locked(
+        &self,
+        manifest: &Manifest,
+        level: SyncLevel,
+    ) -> Result<(), WalError> {
         let task = match self.begin_task("materialize", HashMap::new()) {
             Begin::Started(t) => {
                 *self.active_reporter.lock() = Some(t.reporter());
                 Some(t)
             }
-            Begin::AlreadyRunning(_) => None, // cannot happen: pack_mutex is held
+            Begin::AlreadyRunning(_) => None, // pack_mutex serializes workers
         };
-        // The whole materialization runs on the bulk runtime (own threads):
-        // nothing in it can stall this runtime's request workers.
-        let arc = self.self_arc.get().cloned();
-        let res = match arc {
-            Some(arc) => {
-                let m = manifest.clone();
-                let task_span = task.as_ref().map(|t| t.span());
-                crate::sync::on_bulk_runtime(async move {
-                    let work = async {
-                        crate::sync::reconcile_packs(&arc, &m, level).await?;
-                        arc.local.refresh_async().await?;
-                        Ok::<(), WalError>(())
-                    };
-                    match task_span {
-                        Some(sp) => work.instrument(sp).await,
-                        None => work.await,
-                    }
-                })
-                .await
+        struct ClearReporter<'a>(&'a PLMutex<Option<Reporter>>);
+        impl Drop for ClearReporter<'_> {
+            fn drop(&mut self) {
+                *self.0.lock() = None;
             }
-            None => {
-                let res = async {
-                    crate::sync::reconcile_packs(self, &manifest, level).await?;
-                    self.local.refresh_async().await?;
-                    Ok::<(), WalError>(())
-                };
-                match &task {
-                    Some(t) => res.instrument(t.span()).await,
-                    None => res.await,
-                }
-            }
+        }
+        let _reporter = ClearReporter(&self.active_reporter);
+        let work = async {
+            crate::sync::reconcile_packs(self, manifest, level).await?;
+            self.local.refresh_async().await?;
+            Ok::<(), WalError>(())
         };
-        *self.active_reporter.lock() = None;
+        let res = match &task {
+            Some(t) => work.instrument(t.span()).await,
+            None => work.await,
+        };
         if let Some(t) = task {
             match &res {
                 Ok(()) => {

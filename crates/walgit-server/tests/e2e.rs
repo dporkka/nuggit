@@ -930,13 +930,9 @@ async fn lfs_roundtrip_when_available() -> TestResult {
         std::fs::read_to_string(p.join("blob.bin"))?.starts_with("version https://git-lfs"),
         "pointer only"
     );
-    assert!(
-        !p.join(".git/lfs/objects").exists()
-            || std::fs::read_dir(p.join(".git/lfs/objects"))?
-                .next()
-                .is_none(),
-        "no local LFS bytes"
-    );
+    // Git LFS 3.7.1 may create empty fan-out directories even when smudge
+    // is skipped. Check actual files, not the existence of directories.
+    assert_no_local_lfs_payloads(p)?;
     git_in(p, &["lfs", "install", "--local"])?;
     git_in(p, &["config", "user.email", "t@t"])?;
     git_in(p, &["config", "user.name", "T"])?;
@@ -952,6 +948,7 @@ async fn lfs_roundtrip_when_available() -> TestResult {
             "move the LFS file (pointer only, no bytes here)",
         ],
     )?;
+    assert_no_local_lfs_payloads(p)?;
     let out = std::process::Command::new("git")
         .current_dir(p)
         .env("GIT_TRACE", "1")
@@ -963,6 +960,60 @@ async fn lfs_roundtrip_when_available() -> TestResult {
         "push from a pointer-only clone must succeed (server has the object):\n{err}"
     );
     assert!(!err.contains("missing locally and on remote"), "{err}");
+    assert_no_local_lfs_payloads(p)?;
+    let restored = tempfile::tempdir()?;
+    git(
+        &[
+            "-c",
+            "filter.lfs.clean=git-lfs clean -- %f",
+            "-c",
+            "filter.lfs.smudge=git-lfs smudge -- %f",
+            "-c",
+            "filter.lfs.process=git-lfs filter-process",
+            "-c",
+            "filter.lfs.required=true",
+            "clone",
+            &server.repo_url("t", "r"),
+            restored.path().to_str().unwrap(),
+        ],
+        restored.path().parent().unwrap(),
+    )?;
+    assert_eq!(
+        std::fs::read(restored.path().join("moved.bin"))?,
+        b"this is a large blob payload\n"
+    );
+    assert!(!restored.path().join("blob.bin").exists());
+    assert_eq!(
+        git_in(p, &["rev-parse", "HEAD"])?.trim(),
+        git_in(restored.path(), &["rev-parse", "HEAD"])?.trim()
+    );
+    Ok(())
+}
+
+fn assert_no_local_lfs_payloads(repo: &std::path::Path) -> TestResult {
+    let root = repo.join(".git/lfs/objects");
+    let mut dirs = vec![root];
+    while let Some(dir) = dirs.pop() {
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(e)
+                if e.kind() == std::io::ErrorKind::NotFound
+                    && dir == repo.join(".git/lfs/objects") =>
+            {
+                continue;
+            }
+            Err(e) => return Err(e.into()),
+        };
+        for entry in entries {
+            let entry = entry?;
+            assert!(
+                entry.file_type()?.is_dir(),
+                "unexpected local LFS object: {}",
+                entry.path().display()
+            );
+            dirs.push(entry.path());
+        }
+    }
     Ok(())
 }
 
