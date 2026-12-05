@@ -99,19 +99,14 @@ impl Bridge {
     /// Publish everything committed after the cursor, then advance it.
     pub async fn catch_up(&self, id: &RepoId) -> anyhow::Result<CatchUp> {
         let _serial = self.serial.lock().await;
-        let handle = self.registry.open(id).await?;
-        let manifest = {
-            let guard = handle.sync_refs().await?;
-            let m = handle.manifest();
-            drop(guard);
-            m
-        };
+        let snapshot = self.registry.log_snapshot(id).await?;
+        let manifest = snapshot.manifest();
         let head = manifest.head_seq;
         // Entries below `min_seq` are folded into a checkpoint and no longer
         // in the manifest's log window; `min_seq - 1` is the newest seq we
         // can read after. A cold cursor must not imply prior acknowledgement.
         let readable_from = manifest.min_seq.saturating_sub(1);
-        let store = handle.store();
+        let store = snapshot.store();
 
         let (cursor, version) = match store.get_bytes(CURSOR_KEY).await? {
             Some((meta, bytes)) => {
@@ -149,11 +144,11 @@ impl Bridge {
         }
         let mut next = from;
         while let Some((first, last)) = bridge_window::next_window(next, head) {
-            let entries = handle
-                .read_log_bounded(first, last, bridge_window::WINDOW_BYTES)
+            let entries = snapshot
+                .read_bounded(first, last, bridge_window::WINDOW_BYTES)
                 .await?;
-            // Compare against the initial committed manifest, so a later
-            // checkpoint cannot silently remove entries from this catch-up.
+            // Read and compare against one committed manifest snapshot.
+            // Concurrent retention removing a referenced segment fails closed.
             // Burned sequence numbers between committed segments are legal.
             bridge_window::validate_coverage(
                 first,
@@ -204,7 +199,7 @@ impl Bridge {
         Ok(report)
     }
 
-    /// Every repo (a `list` + one conditional manifest GET each): the backstop
+    /// Every repo (a `list` + one fresh manifest GET each): the backstop
     /// behind the notifications, and the health check — finding work here
     /// means they are not flowing.
     pub async fn sweep(&self) {

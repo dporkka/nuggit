@@ -350,3 +350,122 @@ async fn bridge_delivers_committed_entries_across_burned_orphan_slot() -> TestRe
     assert_eq!(bridge.catch_up(&id).await?.emitted, 0);
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn bridge_cold_catch_up_does_not_read_acknowledged_wal() -> TestResult {
+    use walgit_store::{
+        ObjectStoreExt,
+        fault::{FaultPlan, FaultStore},
+    };
+    let (url, captured) = webhook().await;
+    let cfg = |c: &mut walgit_config::Config| {
+        bridge_cfg(&url, Duration::ZERO)(c);
+        c.wal.snapshot_every_entries = 0;
+        c.wal.checkpoint_interval = Duration::ZERO;
+        c.wal.checkpoint_tail_bytes = walgit_config::ByteSize::b(0);
+    };
+    let writer = Server::start_with_tweak(cfg).await?;
+    let id = walgit_git::RepoId::new("t", "bounded-cold")?;
+    writer.put_repo("t", "bounded-cold").await?;
+    let src = TestRepo::synthetic(1, 1)?;
+    git_in(&src, &["branch", "-M", "main"])?;
+    let remote = writer.repo_url("t", "bounded-cold");
+    git_in(&src, &["push", &remote, "main"])?;
+    let original = writer.state.bridge.clone().expect("bridge enabled");
+    assert_eq!(original.catch_up(&id).await?.emitted, 1);
+    git_in(&src, &["commit", "--allow-empty", "-m", "second"])?;
+    git_in(&src, &["push", &remote, "main"])?;
+    let link = FaultStore::new(writer.store.clone(), "cold-events", 123);
+    link.set(FaultPlan {
+        deny_keys: vec![walgit_proto::keys::log_segment_key(1)],
+        ..Default::default()
+    });
+    let cold = Server::start_with_link(writer.store.clone(), link.clone(), cfg).await?;
+    let report = cold
+        .state
+        .bridge
+        .as_ref()
+        .expect("bridge enabled")
+        .catch_up(&id)
+        .await?;
+    assert_eq!(
+        (report.from_seq, report.head_seq, report.emitted),
+        (1, 2, 1)
+    );
+    assert_eq!(
+        link.stats()
+            .denied
+            .load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "bridge attempted to materialize an already acknowledged segment"
+    );
+    let (_, bytes) = writer
+        .store
+        .get_bytes("repos/t/bounded-cold/events/cursor.json")
+        .await?
+        .expect("cursor");
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&bytes)?["published_seq"],
+        2
+    );
+    assert_eq!(captured.lock().unwrap().len(), 2);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn bridge_multiple_windows_reuse_one_manifest_snapshot() -> TestResult {
+    use std::sync::atomic::Ordering;
+    use walgit_proto::v1::{EntryKind, LogEntry, LogSegmentRef, Manifest};
+    use walgit_store::{ObjectStoreExt, PutMode, fault::FaultStore, memory::MemoryStore};
+    let (url, captured) = webhook().await;
+    let truth = MemoryStore::shared();
+    let id = walgit_git::RepoId::new("t", "two-windows")?;
+    let scoped = walgit_store::Prefixed::new(truth.clone(), id.store_prefix());
+    let entries: Vec<_> = (1..=129)
+        .map(|seq| LogEntry {
+            seq,
+            kind: EntryKind::Settings as i32,
+            ..Default::default()
+        })
+        .collect();
+    let bytes = walgit_proto::frame::encode_entries(entries.iter());
+    let key = walgit_proto::keys::log_segment_key(1);
+    let manifest = Manifest {
+        format_version: walgit_proto::WAL_FORMAT_VERSION,
+        repo: id.to_string(),
+        object_format: "sha1".into(),
+        head_seq: 129,
+        min_seq: 1,
+        revision: 1,
+        log_segments: vec![LogSegmentRef {
+            key: key.clone(),
+            first_seq: 1,
+            last_seq: 129,
+            size: bytes.len() as u64,
+            sealed: true,
+        }],
+        ..Default::default()
+    };
+    scoped.put_bytes(&key, bytes, PutMode::Create).await?;
+    scoped
+        .put_bytes(
+            "manifest.pb",
+            walgit_proto::manifest::encode(&manifest),
+            PutMode::Create,
+        )
+        .await?;
+    let link = FaultStore::new(truth.clone(), "two-windows", 42);
+    let cold =
+        Server::start_with_link(truth, link.clone(), bridge_cfg(&url, Duration::ZERO)).await?;
+    let before = link.stats().ops.load(Ordering::SeqCst);
+    let report = cold.state.bridge.as_ref().unwrap().catch_up(&id).await?;
+    let calls = link.stats().ops.load(Ordering::SeqCst) - before;
+    assert_eq!(
+        (report.from_seq, report.head_seq, report.emitted),
+        (0, 129, 0)
+    );
+    // 1 manifest GET + 1 cursor GET + 2 overlapping segment GETs + 1 cursor PUT.
+    assert_eq!(calls, 5, "unexpected extra reads/materialization");
+    assert!(captured.lock().unwrap().is_empty());
+    Ok(())
+}

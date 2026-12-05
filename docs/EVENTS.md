@@ -144,3 +144,10 @@ sweep_interval = "5m"
 2. Dedup durably on `(repo, _walgit.seq, ref_name)` within a trusted forge instance; the delivery digest is not a substitute for per-event identity.
 3. Order by `_walgit.seq` within a repo; do not assume order across repos.
 4. On a gap alert, recover retained or archived WAL; if unavailable, require explicit reconciliation and baseline approval. A retry may report the same gap again.
+
+
+The event bridge reads one fresh committed manifest snapshot directly from
+the store, without opening/materializing a repository handle. Each bounded
+window uses that same manifest; a segment removed by concurrent retention
+causes a read failure and the durable cursor remains unchanged. Already
+acknowledged segments outside the requested interval are not fetched.

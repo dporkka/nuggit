@@ -101,3 +101,14 @@ link, so a scenario can assert "a push on a healthy link is ≤ N requests" as a
 - What moved to the failure path, and how often that path runs (measured or reasoned).
 - Which CAS'd object's write rate changes.
 - Sim scenario(s) covering the new failure mode; `Stats::ops` budget assertion if the hot path changed.
+
+
+### Event bridge bounded catch-up
+Before the snapshot path, a cold bridge opened a Git registry handle, replayed
+retained refs, refreshed the manifest, and issued another freshness request for
+every 128-sequence window. That materialization was outside the 32 MiB window
+budget. The bridge now uses one fresh manifest GET, one cursor GET, bounded
+segment GETs per window, and one conditional cursor PUT if advancing. It does
+not materialize local Git state. A missing segment referenced by the snapshot
+or a coverage/budget failure freezes the cursor. Segment GETs may repeat if one
+segment overlaps multiple windows; there is no per-window manifest refresh.
