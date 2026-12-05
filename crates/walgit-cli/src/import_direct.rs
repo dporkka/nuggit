@@ -359,7 +359,8 @@ pub async fn run_with_store(
     let existing = repo_store.get_bytes(keys::MANIFEST).await?;
     let (base_manifest, base_version) = match existing {
         Some((meta, bytes)) => {
-            let m = Manifest::decode(bytes.as_ref()).context("decoding existing manifest")?;
+            let m = walgit_proto::manifest::decode(bytes.as_ref())
+                .context("decoding existing manifest")?;
             if m.object_format != format.as_str() {
                 bail!(
                     "object format mismatch: repo is {}, source is {}",
@@ -849,7 +850,7 @@ pub async fn run_with_store(
     match repo_store
         .put(
             keys::MANIFEST,
-            PutBody::Bytes(manifest.encode_to_vec().into()),
+            PutBody::Bytes(walgit_proto::manifest::encode(&manifest).into()),
             mode.into(),
         )
         .await
@@ -1517,7 +1518,7 @@ mod resume_tests {
         );
         total_uploaded += r.uploaded;
         let repo_store = Prefixed::new(store.clone(), id.store_prefix());
-        let m = Manifest::decode(
+        let m = walgit_proto::manifest::decode(
             repo_store
                 .get_bytes(keys::MANIFEST)
                 .await
@@ -1570,7 +1571,7 @@ mod resume_tests {
         assert!(r2.noop, "{r2:?}");
         assert_eq!((r2.uploaded, r2.cas), (0, 0));
         assert_eq!(cas, 1);
-        let m2 = Manifest::decode(
+        let m2 = walgit_proto::manifest::decode(
             repo_store
                 .get_bytes(keys::MANIFEST)
                 .await
@@ -1613,7 +1614,7 @@ mod resume_tests {
         repo_store
             .put(
                 keys::MANIFEST,
-                PutBody::Bytes(m.encode_to_vec().into()),
+                PutBody::Bytes(walgit_proto::manifest::encode(&m).into()),
                 PutOptions::from(PutMode::Create),
             )
             .await

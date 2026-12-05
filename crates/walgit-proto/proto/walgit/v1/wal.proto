@@ -25,7 +25,7 @@ import "google/protobuf/timestamp.proto";
 // ---------------------------------------------------------------------------
 
 message Manifest {
-  // Bumped only on incompatible layout changes. Readers reject unknown values.
+  // v2 manifests carry an incompatible wire envelope; normal readers reject raw v1.
   uint32 format_version = 1;
   // "<owner>/<repo>"
   string repo = 2;

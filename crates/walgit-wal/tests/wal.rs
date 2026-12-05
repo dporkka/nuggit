@@ -2382,7 +2382,7 @@ async fn test_first_state_time_uses_the_checkpoint_when_early_entries_are_untime
     use walgit_store::ObjectStoreExt;
     let mkey = format!("{}{}", id.store_prefix(), walgit_proto::keys::MANIFEST);
     let (_, bytes) = store.get_bytes(&mkey).await.unwrap().unwrap();
-    let mut m = walgit_proto::v1::Manifest::decode(bytes.as_ref()).unwrap();
+    let mut m = walgit_proto::manifest::decode(bytes.as_ref()).unwrap();
     {
         let cp = m.checkpoint.as_mut().unwrap();
         cp.first_state_at = None;
@@ -2390,7 +2390,11 @@ async fn test_first_state_time_uses_the_checkpoint_when_early_entries_are_untime
         cp.created_at = Some(walgit_proto::time::from_system(t("2026-08-02T00:00:00Z")));
     }
     store
-        .put_bytes(&mkey, m.encode_to_vec(), walgit_store::PutMode::Overwrite)
+        .put_bytes(
+            &mkey,
+            walgit_proto::manifest::encode(&m),
+            walgit_store::PutMode::Overwrite,
+        )
         .await
         .unwrap();
     let seg = m.log_segments.iter().find(|s| s.first_seq == 2).unwrap();
@@ -2486,7 +2490,7 @@ async fn test_checkpoint_times_come_from_the_object_when_the_ref_has_none() {
     use walgit_store::ObjectStoreExt;
     let mkey = format!("{}{}", id.store_prefix(), walgit_proto::keys::MANIFEST);
     let (_, bytes) = store.get_bytes(&mkey).await.unwrap().unwrap();
-    let mut m = walgit_proto::v1::Manifest::decode(bytes.as_ref()).unwrap();
+    let mut m = walgit_proto::manifest::decode(bytes.as_ref()).unwrap();
     let cp_key = {
         let cp = m.checkpoint.as_mut().unwrap();
         cp.created_at = None;
@@ -2495,7 +2499,11 @@ async fn test_checkpoint_times_come_from_the_object_when_the_ref_has_none() {
         format!("{}{}", id.store_prefix(), cp.key)
     };
     store
-        .put_bytes(&mkey, m.encode_to_vec(), walgit_store::PutMode::Overwrite)
+        .put_bytes(
+            &mkey,
+            walgit_proto::manifest::encode(&m),
+            walgit_store::PutMode::Overwrite,
+        )
         .await
         .unwrap();
     let (_, bytes) = store.get_bytes(&cp_key).await.unwrap().unwrap();
@@ -2593,13 +2601,12 @@ async fn a_landed_cas_is_ok_even_when_the_local_apply_fails_and_the_next_sync_re
         res.err().map(|e| e.to_string())
     );
     // The bucket has it …
-    let (_, m) = walgit_store::coord::get_message::<walgit_proto::v1::Manifest>(
-        handle.store(),
-        walgit_proto::keys::MANIFEST,
-    )
-    .await
-    .unwrap()
-    .unwrap();
+    let (_, raw) =
+        walgit_store::ObjectStoreExt::get_bytes(handle.store(), walgit_proto::keys::MANIFEST)
+            .await
+            .unwrap()
+            .unwrap();
+    let m = walgit_proto::manifest::decode(&raw).unwrap();
     assert_eq!(m.head_seq, 2);
     // … the local copy is behind (the lock blocked update-ref) …
     assert_eq!(

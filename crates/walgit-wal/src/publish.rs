@@ -36,7 +36,6 @@
 
 use crate::error::{RefError, WalError};
 use crate::handle::RepoHandle;
-use prost::Message;
 use std::collections::HashMap;
 use std::sync::{Arc, atomic::Ordering};
 use tokio::sync::{mpsc, oneshot};
@@ -222,11 +221,10 @@ const MAX_BURN: u32 = 8;
 pub(crate) async fn read_manifest_fresh(store: &Prefixed) -> Result<Option<Manifest>, WalError> {
     use walgit_store::ObjectStoreExt;
     match store.get_bytes(keys::MANIFEST).await? {
-        Some((_, b)) => {
-            Ok(Some(Manifest::decode(b.as_ref()).map_err(|e| {
-                WalError::Corrupt(format!("manifest decode: {e}"))
-            })?))
-        }
+        Some((_, b)) => Ok(Some(
+            walgit_proto::manifest::decode(b.as_ref())
+                .map_err(|e| WalError::Corrupt(format!("manifest decode: {e}")))?,
+        )),
         None => Ok(None),
     }
 }
@@ -246,8 +244,8 @@ pub(crate) async fn cas_manifest(
             key: keys::MANIFEST.into(),
         });
     };
-    let current =
-        Manifest::decode(bytes.as_ref()).map_err(|e| StoreError::other(anyhow::Error::new(e)))?;
+    let current = walgit_proto::manifest::decode(bytes.as_ref())
+        .map_err(|e| StoreError::other(anyhow::Error::new(e)))?;
     if known != Some(&meta.version) || &current != base {
         handle.manifest_version.lock().take();
         handle.last_freshness.lock().take();
@@ -278,7 +276,7 @@ pub(crate) async fn publish_policy_impl(
             .get_bytes(keys::MANIFEST)
             .await?
             .ok_or(WalError::NotFound)?;
-        let mut manifest = Manifest::decode(bytes.as_ref())
+        let mut manifest = walgit_proto::manifest::decode(bytes.as_ref())
             .map_err(|e| WalError::Corrupt(format!("manifest decode: {e}")))?;
         let revision = manifest
             .policy
@@ -300,7 +298,7 @@ pub(crate) async fn publish_policy_impl(
             .store
             .put_bytes(
                 keys::MANIFEST,
-                manifest.encode_to_vec(),
+                walgit_proto::manifest::encode(&manifest),
                 PutMode::Update(meta.version),
             )
             .await
@@ -771,7 +769,7 @@ async fn process_batch(handle: &RepoHandle, batch: Vec<PublishRequest>) -> Resul
         updated.revision += 1;
 
         // CAS manifest
-        let buf = updated.encode_to_vec();
+        let buf = walgit_proto::manifest::encode(&updated);
 
         let cas = cas_manifest(handle, &manifest, known_version.as_ref(), buf)
             .instrument(span.clone())
@@ -1156,7 +1154,7 @@ pub(crate) async fn publish_compact_impl(
         updated.writer = writer.to_string();
         updated.revision += 1;
 
-        let buf = updated.encode_to_vec();
+        let buf = walgit_proto::manifest::encode(&updated);
 
         let cas = cas_manifest(handle, &manifest, known_version.as_ref(), buf).await;
         let committed = match cas {
@@ -1296,7 +1294,7 @@ pub(crate) async fn annotate_pack_impl(
             handle,
             &current,
             known_version.as_ref(),
-            updated.encode_to_vec(),
+            walgit_proto::manifest::encode(&updated),
         )
         .await
         {
@@ -1438,7 +1436,7 @@ pub(crate) async fn publish_settings_impl(
         updated.updated_at = Some(time::now());
         updated.writer = writer.to_string();
         updated.revision += 1;
-        let buf = updated.encode_to_vec();
+        let buf = walgit_proto::manifest::encode(&updated);
 
         match cas_manifest(handle, &manifest, known_version.as_ref(), buf).await {
             Ok(meta) => {

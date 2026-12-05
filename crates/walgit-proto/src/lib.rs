@@ -12,7 +12,9 @@ pub use prost::Message;
 pub use prost_types;
 
 /// Current `Manifest.format_version`.
-pub const WAL_FORMAT_VERSION: u32 = 1;
+pub const WAL_FORMAT_VERSION: u32 = 2;
+
+pub mod manifest;
 
 /// Repo-relative object keys. Everything is under `repos/<owner>/<repo>/`.
 pub mod keys {

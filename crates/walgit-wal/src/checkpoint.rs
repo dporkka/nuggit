@@ -237,7 +237,7 @@ async fn write_checkpoint_inner(handle: &RepoHandle) -> Result<CheckpointRef, Wa
         updated.writer = writer.to_string();
         updated.revision += 1;
 
-        let buf = updated.encode_to_vec();
+        let buf = walgit_proto::manifest::encode(&updated);
         match crate::publish::cas_manifest(handle, &current_manifest, known_version.as_ref(), buf)
             .await
         {
