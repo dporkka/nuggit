@@ -3,7 +3,14 @@
 // This fixture intentionally refuses remote endpoints and arbitrary bucket
 // names. It creates fresh namespaces on a disposable local S3 server.
 pub async fn local_s3_link(prefix: &str) -> anyhow::Result<walgit_store::DynStore> {
-    let endpoint = std::env::var("NUGGIT_TEST_S3_ENDPOINT")?;
+    local_s3_link_at(prefix, "NUGGIT_TEST_S3_ENDPOINT").await
+}
+
+pub async fn local_s3_link_at(
+    prefix: &str,
+    endpoint_env: &str,
+) -> anyhow::Result<walgit_store::DynStore> {
+    let endpoint = std::env::var(endpoint_env)?;
     let url = reqwest::Url::parse(&endpoint)?;
     anyhow::ensure!(
         url.scheme() == "http"
