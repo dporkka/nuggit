@@ -64,6 +64,9 @@ pub(crate) struct PublishRequest {
     /// Explicit entry time (history replay); None = now. Validated monotonic
     /// (>= the head entry's created_at) before the batch is written.
     pub(crate) created_at: Option<prost_types::Timestamp>,
+    /// None = trusted internal operator; Some(snapshot) = HTTP authorization
+    /// decision, including Some(None) for a missing manifest policy.
+    pub(crate) policy: Option<Option<walgit_proto::v1::RepoPolicyState>>,
     pub(crate) response: oneshot::Sender<Result<PublishResult, WalError>>,
 }
 
@@ -226,6 +229,95 @@ pub(crate) async fn read_manifest_fresh(store: &Prefixed) -> Result<Option<Manif
         }
         None => Ok(None),
     }
+}
+
+/// Confirm that the CAS version belongs to the exact manifest used to build
+/// the replacement. A cache update racing the two local reads must never
+/// overwrite a more recent policy (or any other committed manifest state).
+pub(crate) async fn cas_manifest(
+    handle: &RepoHandle,
+    base: &Manifest,
+    known: Option<&walgit_store::Version>,
+    body: Vec<u8>,
+) -> Result<walgit_store::ObjectMeta, StoreError> {
+    use walgit_store::ObjectStoreExt;
+    let Some((meta, bytes)) = handle.store.get_bytes(keys::MANIFEST).await? else {
+        return Err(StoreError::NotFound {
+            key: keys::MANIFEST.into(),
+        });
+    };
+    let current =
+        Manifest::decode(bytes.as_ref()).map_err(|e| StoreError::other(anyhow::Error::new(e)))?;
+    if known != Some(&meta.version) || &current != base {
+        handle.manifest_version.lock().take();
+        handle.last_freshness.lock().take();
+        return Err(StoreError::PreconditionFailed {
+            key: keys::MANIFEST.into(),
+            current: Some(meta.version),
+        });
+    }
+    handle
+        .store
+        .put_bytes(keys::MANIFEST, body, PutMode::Update(meta.version))
+        .await
+}
+
+/// Policy mutations deliberately do not advance the WAL sequence: ref event
+/// consumers must not mistake a policy-only CAS for a missing ref event.
+pub(crate) async fn publish_policy_impl(
+    handle: &RepoHandle,
+    json: Option<String>,
+) -> Result<u64, WalError> {
+    use walgit_store::ObjectStoreExt;
+    if json.as_ref().is_some_and(|s| s.len() > 64 * 1024) {
+        return Err(WalError::Invalid("policy document exceeds 64 KiB".into()));
+    }
+    for _ in 0..handle.cfg.wal.cas_max_retries {
+        let (meta, bytes) = handle
+            .store
+            .get_bytes(keys::MANIFEST)
+            .await?
+            .ok_or(WalError::NotFound)?;
+        let mut manifest = Manifest::decode(bytes.as_ref())
+            .map_err(|e| WalError::Corrupt(format!("manifest decode: {e}")))?;
+        let revision = manifest
+            .policy
+            .as_ref()
+            .map_or(0, |p| p.revision)
+            .checked_add(1)
+            .ok_or_else(|| WalError::Invalid("policy revision exhausted".into()))?;
+        manifest.policy = Some(walgit_proto::v1::RepoPolicyState {
+            revision,
+            json: json.clone(),
+        });
+        manifest.revision = manifest
+            .revision
+            .checked_add(1)
+            .ok_or_else(|| WalError::Invalid("manifest revision exhausted".into()))?;
+        manifest.updated_at = Some(time::now());
+        manifest.writer = crate::handle::instance_id();
+        match handle
+            .store
+            .put_bytes(
+                keys::MANIFEST,
+                manifest.encode_to_vec(),
+                PutMode::Update(meta.version),
+            )
+            .await
+        {
+            Ok(_) => {
+                // Do not install a manifest over a newer local ref snapshot.
+                // Every subsequent read/guard uses the authoritative version.
+                handle.last_freshness.lock().take();
+                return Ok(revision);
+            }
+            Err(StoreError::PreconditionFailed { .. }) => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Err(WalError::Retry {
+        attempts: handle.cfg.wal.cas_max_retries,
+    })
 }
 
 /// Claim `log/<seq>.pb` for the entries that `encode(first_seq)` produces,
@@ -518,6 +610,22 @@ async fn process_batch(handle: &RepoHandle, batch: Vec<PublishRequest>) -> Resul
         let mut floor: Option<std::time::SystemTime> = handle.last_entry_time.lock().clone();
         for req in &batch {
             let mut per_ref = verify_txn(&req.txn, &working_refs);
+            if req
+                .policy
+                .as_ref()
+                .is_some_and(|expected| expected != &manifest.policy)
+            {
+                for (_, result) in &mut per_ref {
+                    *result = Err(RefError::Rejected(
+                        "repository policy changed; retry push".into(),
+                    ));
+                }
+                verified.push(Verified {
+                    per_ref,
+                    valid: false,
+                });
+                continue;
+            }
             if let Some(ts) = &req.created_at {
                 let t = time::to_system(ts);
                 if let Some(f) = floor {
@@ -664,18 +772,8 @@ async fn process_batch(handle: &RepoHandle, batch: Vec<PublishRequest>) -> Resul
 
         // CAS manifest
         let buf = updated.encode_to_vec();
-        let mode = match &known_version {
-            Some(v) => PutMode::Update(v.clone()),
-            None => PutMode::Create,
-        };
 
-        let cas = handle
-            .store
-            .put(
-                keys::MANIFEST,
-                PutBody::Bytes(bytes::Bytes::from(buf)),
-                mode.into(),
-            )
+        let cas = cas_manifest(handle, &manifest, known_version.as_ref(), buf)
             .instrument(span.clone())
             .await;
         // A non-412 error is ambiguous: the bucket may have applied the CAS and
@@ -1059,19 +1157,8 @@ pub(crate) async fn publish_compact_impl(
         updated.revision += 1;
 
         let buf = updated.encode_to_vec();
-        let mode = match &known_version {
-            Some(v) => PutMode::Update(v.clone()),
-            None => PutMode::Create,
-        };
 
-        let cas = handle
-            .store
-            .put(
-                keys::MANIFEST,
-                PutBody::Bytes(bytes::Bytes::from(buf)),
-                mode.into(),
-            )
-            .await;
+        let cas = cas_manifest(handle, &manifest, known_version.as_ref(), buf).await;
         let committed = match cas {
             Ok(meta) => Some((updated, meta.version)),
             Err(StoreError::PreconditionFailed { .. }) => None,
@@ -1204,18 +1291,14 @@ pub(crate) async fn annotate_pack_impl(
         updated.updated_at = Some(time::now());
         updated.writer = writer.to_string();
         updated.revision += 1;
-        let mode = match &known_version {
-            Some(v) => PutMode::Update(v.clone()),
-            None => PutMode::Create,
-        };
-        match handle
-            .store
-            .put(
-                keys::MANIFEST,
-                PutBody::Bytes(bytes::Bytes::from(updated.encode_to_vec())),
-                mode.into(),
-            )
-            .await
+
+        match cas_manifest(
+            handle,
+            &current,
+            known_version.as_ref(),
+            updated.encode_to_vec(),
+        )
+        .await
         {
             Ok(meta) => {
                 *handle.manifest.write() = Arc::new(updated.clone());
@@ -1356,19 +1439,8 @@ pub(crate) async fn publish_settings_impl(
         updated.writer = writer.to_string();
         updated.revision += 1;
         let buf = updated.encode_to_vec();
-        let mode = match &known_version {
-            Some(v) => PutMode::Update(v.clone()),
-            None => PutMode::Create,
-        };
-        match handle
-            .store
-            .put(
-                keys::MANIFEST,
-                PutBody::Bytes(bytes::Bytes::from(buf)),
-                mode.into(),
-            )
-            .await
-        {
+
+        match cas_manifest(handle, &manifest, known_version.as_ref(), buf).await {
             Ok(meta) => {
                 *handle.manifest.write() = Arc::new(updated.clone());
                 *handle.manifest_version.lock() = Some(meta.version.clone());

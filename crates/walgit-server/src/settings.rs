@@ -463,9 +463,10 @@ pub async fn http_policy_dry_run(
         .clamp(1, 200);
     let bytes = crate::collect_body(body).await?;
     let policy = if bytes.iter().all(|b| b.is_ascii_whitespace()) {
-        crate::policy::load_effective(&st.store, &route.id, st.cfg.server.auth.mode)
+        crate::policy::load_effective(&h, st.cfg.server.auth.mode)
             .await
             .map_err(|e| ApiError::Internal(e.to_string()))?
+            .0
     } else {
         crate::policy::parse_document(&bytes).map_err(|e| ApiError::BadRequest(e.to_string()))?
     };

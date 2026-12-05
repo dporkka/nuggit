@@ -840,6 +840,7 @@ pub async fn run_with_store(
         writer: format!("walgit-import@{}", hostname()),
         revision: base_manifest.as_ref().map(|m| m.revision).unwrap_or(0) + 1,
         settings: None,
+        policy: base_manifest.as_ref().and_then(|m| m.policy.clone()),
     };
     let mode = match base_version {
         Some(v) => PutMode::Update(v),

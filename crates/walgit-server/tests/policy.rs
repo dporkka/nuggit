@@ -1,5 +1,7 @@
 //! Per-repo push policy: HTTP get/put/delete and receive-pack enforcement.
+mod fixture_store;
 mod harness;
+use fixture_store::{copy_quiescent_repo, local_s3_link};
 
 type TestResult = anyhow::Result<()>;
 use anyhow::Context;
@@ -295,5 +297,356 @@ async fn explicit_admin_can_install_policy_and_clear_restores_default() -> TestR
     );
     let restored: serde_json::Value = get().send().await?.error_for_status()?.json().await?;
     assert_eq!(restored, initial);
+    Ok(())
+}
+
+// Pause precisely before the writer's manifest CAS, after the receive-pack
+// policy decision. The admin has a separate server and object-store link.
+struct ManifestGate {
+    inner: walgit_store::DynStore,
+    armed: std::sync::atomic::AtomicBool,
+    entered: tokio::sync::Notify,
+    resume: tokio::sync::Notify,
+}
+
+#[async_trait::async_trait]
+impl walgit_store::ObjectStore for ManifestGate {
+    fn backend(&self) -> &'static str {
+        self.inner.backend()
+    }
+    async fn get(
+        &self,
+        key: &str,
+        opts: walgit_store::GetOptions,
+    ) -> walgit_store::Result<walgit_store::GetResult> {
+        self.inner.get(key, opts).await
+    }
+    async fn head(&self, key: &str) -> walgit_store::Result<Option<walgit_store::ObjectMeta>> {
+        self.inner.head(key).await
+    }
+    async fn put(
+        &self,
+        key: &str,
+        body: walgit_store::PutBody,
+        opts: walgit_store::PutOptions,
+    ) -> walgit_store::Result<walgit_store::ObjectMeta> {
+        if key.ends_with("/manifest.pb")
+            && self.armed.swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            self.entered.notify_one();
+            self.resume.notified().await;
+        }
+        self.inner.put(key, body, opts).await
+    }
+    async fn delete(
+        &self,
+        key: &str,
+        version: Option<walgit_store::Version>,
+    ) -> walgit_store::Result<()> {
+        self.inner.delete(key, version).await
+    }
+    fn list(
+        &self,
+        prefix: &str,
+        after: Option<&str>,
+    ) -> walgit_store::BoxStream<'static, walgit_store::Result<walgit_store::ObjectMeta>> {
+        self.inner.list(prefix, after)
+    }
+    async fn list_prefixes(&self, prefix: &str) -> walgit_store::Result<Vec<String>> {
+        self.inner.list_prefixes(prefix).await
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn policy_revocation_wins_before_stale_ref_cas() -> TestResult {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    use std::time::Duration;
+    let store = walgit_store::memory::MemoryStore::shared();
+    let gate = Arc::new(ManifestGate {
+        inner: store.clone(),
+        armed: AtomicBool::new(false),
+        entered: tokio::sync::Notify::new(),
+        resume: tokio::sync::Notify::new(),
+    });
+    let config = |c: &mut walgit_config::Config| {
+        c.wal.snapshot_every_entries = 0;
+        c.wal.checkpoint_interval = Duration::ZERO;
+        c.wal.checkpoint_tail_bytes = walgit_config::ByteSize::b(0);
+    };
+    let writer = Server::start_with_link(store.clone(), gate.clone(), config).await?;
+    let admin = Server::start_with_store_and_tweak(store, config).await?;
+    writer.put_repo("t", "policy-race").await?;
+    let src = TestRepo::synthetic(1, 1)?;
+    git_in(&src, &["branch", "-M", "main"])?;
+    let remote = writer.repo_url("t", "policy-race");
+    git_in(&src, &["remote", "add", "origin", &remote])?;
+    git_in(&src, &["push", "-u", "origin", "main"])?;
+    let initial = admin.ls_remote("t", "policy-race").await?;
+    let client = reqwest::Client::new();
+    let policy = format!("{}/t/policy-race/policy", admin.base_url);
+    assert_eq!(
+        client
+            .put(&policy)
+            .body(r#"{"version":1,"rules":[]}"#)
+            .send()
+            .await?
+            .status(),
+        204
+    );
+    gate.armed.store(true, Ordering::SeqCst);
+    let dir = src.dir.clone();
+    let push = tokio::task::spawn_blocking(move || {
+        Command::new("git")
+            .current_dir(dir)
+            .args(["push", "origin", ":refs/heads/main"])
+            .output()
+    });
+    tokio::time::timeout(Duration::from_secs(15), gate.entered.notified()).await?;
+    let revoked = client.put(&policy).body(PROTECT_MAIN).send().await;
+    gate.resume.notify_one();
+    assert_eq!(revoked?.status(), 204);
+    let outcome = tokio::time::timeout(Duration::from_secs(20), push).await???;
+    let current = admin.ls_remote("t", "policy-race").await?;
+    assert!(
+        !outcome.status.success(),
+        "stale authorization committed after revocation: {current}"
+    );
+    assert_eq!(
+        current, initial,
+        "protected ref moved after acknowledged revocation"
+    );
+    Ok(())
+}
+
+fn gate_link(inner: walgit_store::DynStore) -> std::sync::Arc<ManifestGate> {
+    std::sync::Arc::new(ManifestGate {
+        inner,
+        armed: std::sync::atomic::AtomicBool::new(false),
+        entered: tokio::sync::Notify::new(),
+        resume: tokio::sync::Notify::new(),
+    })
+}
+
+fn isolated_cfg(c: &mut walgit_config::Config) {
+    c.wal.snapshot_every_entries = 0;
+    c.wal.checkpoint_interval = std::time::Duration::ZERO;
+    c.wal.checkpoint_tail_bytes = walgit_config::ByteSize::b(0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+#[ignore = "requires disposable local RustFS/MinIO fixture; never run against a production bucket"]
+async fn s3_concurrent_writers_and_cold_backup_restore() -> TestResult {
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+    use walgit_store::memory::MemoryStore;
+    let run = uuid::Uuid::new_v4().simple().to_string();
+    let live = format!("nuggit-p0-{run}/live/");
+    let backup = format!("nuggit-p0-{run}/backup/");
+    let restored = format!("nuggit-p0-{run}/restored/");
+    let truth = local_s3_link(&live).await?;
+    assert_eq!(truth.backend(), "s3");
+    let a = gate_link(local_s3_link(&live).await?);
+    let b = gate_link(local_s3_link(&live).await?);
+    let sa = Server::start_with_link(MemoryStore::shared(), a.clone(), isolated_cfg).await?;
+    let sb = Server::start_with_link(MemoryStore::shared(), b.clone(), isolated_cfg).await?;
+    sa.put_repo("t", "real").await?;
+    let src = TestRepo::synthetic(1, 1)?;
+    git_in(&src, &["branch", "-M", "main"])?;
+    let url_a = sa.repo_url("t", "real");
+    let url_b = sb.repo_url("t", "real");
+    git_in(&src, &["push", &url_a, "main"])?;
+    let base = git_in(&src, &["rev-parse", "HEAD"])?.trim().to_owned();
+    // Distinct clones and server handles, both advertising the same old ref.
+    let work_a = tempfile::tempdir()?;
+    let work_b = tempfile::tempdir()?;
+    for (dir, url, label) in [
+        (work_a.path(), &url_a, "writer-a"),
+        (work_b.path(), &url_b, "writer-b"),
+    ] {
+        git_in(dir, &["clone", "--branch", "main", url, "."])?;
+        git_in(dir, &["config", "user.email", "fixture@example.invalid"])?;
+        git_in(dir, &["config", "user.name", "Fixture"])?;
+        git_in(dir, &["config", "commit.gpgsign", "false"])?;
+        std::fs::write(dir.join("winner.txt"), label)?;
+        git_in(dir, &["add", "winner.txt"])?;
+        git_in(dir, &["commit", "-m", label])?;
+    }
+    let tip_a = git_in(work_a.path(), &["rev-parse", "HEAD"])?
+        .trim()
+        .to_owned();
+    let tip_b = git_in(work_b.path(), &["rev-parse", "HEAD"])?
+        .trim()
+        .to_owned();
+    assert_ne!(tip_a, tip_b);
+    a.armed.store(true, Ordering::SeqCst);
+    b.armed.store(true, Ordering::SeqCst);
+    let lease = format!("--force-with-lease=refs/heads/main:{base}");
+    let launch = |dir: std::path::PathBuf, url: String, lease: String| {
+        tokio::task::spawn_blocking(move || {
+            Command::new("git")
+                .current_dir(dir)
+                .args(["push", &lease, &url, "main"])
+                .output()
+        })
+    };
+    let pa = launch(work_a.path().to_owned(), url_a, lease.clone());
+    let pb = launch(work_b.path().to_owned(), url_b, lease);
+    let entered = tokio::time::timeout(Duration::from_secs(25), async {
+        tokio::join!(a.entered.notified(), b.entered.notified());
+    })
+    .await;
+    // Release even on timeout so no test process remains blocked.
+    a.resume.notify_one();
+    b.resume.notify_one();
+    entered?;
+    let (ra, rb) =
+        tokio::time::timeout(Duration::from_secs(30), async { tokio::join!(pa, pb) }).await?;
+    let (ra, rb) = (ra??, rb??);
+    assert_ne!(
+        ra.status.success(),
+        rb.status.success(),
+        "expected exactly one winner: A={} B={}",
+        String::from_utf8_lossy(&ra.stderr),
+        String::from_utf8_lossy(&rb.stderr)
+    );
+    let winner = if ra.status.success() { tip_a } else { tip_b };
+    let cold = Server::start_with_link(
+        MemoryStore::shared(),
+        local_s3_link(&live).await?,
+        isolated_cfg,
+    )
+    .await?;
+    let refs = cold.ls_remote("t", "real").await?;
+    assert!(refs.contains(&format!("{winner}\trefs/heads/main")));
+    // Policy state and checkpoint must survive copying into another namespace.
+    let client = reqwest::Client::new();
+    let policy_url = format!("{}/t/real/policy", cold.base_url);
+    assert_eq!(
+        client
+            .put(&policy_url)
+            .body(PROTECT_MAIN)
+            .send()
+            .await?
+            .status(),
+        204
+    );
+    let id = walgit_git::RepoId::new("t", "real")?;
+    let handle = cold.state.registry.open(&id).await?;
+    handle.sync_refs().await?;
+    let cp = handle.write_checkpoint().await?;
+    assert!(cp.seq >= 2);
+    let archived = local_s3_link(&backup).await?;
+    let destination = local_s3_link(&restored).await?;
+    let copied = copy_quiescent_repo(&truth, &archived, "repos/t/real/").await?;
+    assert_eq!(
+        copied,
+        copy_quiescent_repo(&archived, &destination, "repos/t/real/").await?
+    );
+    let recovered =
+        Server::start_with_link(MemoryStore::shared(), destination, isolated_cfg).await?;
+    assert_eq!(recovered.ls_remote("t", "real").await?, refs);
+    let clone = tempfile::tempdir()?;
+    git_in(
+        clone.path(),
+        &[
+            "clone",
+            "--branch",
+            "main",
+            &recovered.repo_url("t", "real"),
+            ".",
+        ],
+    )?;
+    assert_eq!(git_in(clone.path(), &["rev-parse", "HEAD"])?.trim(), winner);
+    git_in(clone.path(), &["fsck", "--full"])?;
+    let before_policy: serde_json::Value = client
+        .get(&policy_url)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let after_policy: serde_json::Value = client
+        .get(format!("{}/t/real/policy", recovered.base_url))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(before_policy, after_policy);
+    let recovered_handle = recovered.state.registry.open(&id).await?;
+    assert_eq!(
+        handle.policy_snapshot().await?,
+        recovered_handle.policy_snapshot().await?
+    );
+    assert_eq!(
+        recovered_handle.manifest().head_seq,
+        handle.manifest().head_seq
+    );
+    eprintln!(
+        "actual S3 CAS: one winner, one loser; checkpoint {}; {copied} byte-exact objects copied via backup to cold namespace; Git fsck passed",
+        cp.seq
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn policy_revision_changes_even_for_identical_json_and_clear() -> TestResult {
+    let server = Server::start_with_tweak(isolated_cfg).await?;
+    server.put_repo("t", "revision").await?;
+    let id = walgit_git::RepoId::new("t", "revision")?;
+    let h = server.state.registry.open(&id).await?;
+    assert!(h.policy_snapshot().await?.is_none());
+    let p = walgit_server::policy::parse_document(PROTECT_MAIN.as_bytes())?;
+    assert_eq!(walgit_server::policy::save(&h, &p).await?, 1);
+    let one = h.policy_snapshot().await?.unwrap();
+    assert_eq!(walgit_server::policy::save(&h, &p).await?, 2);
+    let two = h.policy_snapshot().await?.unwrap();
+    assert_eq!(one.json, two.json);
+    assert_eq!((one.revision, two.revision), (1, 2));
+    assert_eq!(walgit_server::policy::clear(&h).await?, 3);
+    let three = h.policy_snapshot().await?.unwrap();
+    assert_eq!(three.revision, 3);
+    assert!(three.json.is_none());
+    h.sync_refs().await?;
+    assert_eq!(
+        h.manifest().head_seq,
+        0,
+        "policy changes are not ref events"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn legacy_external_policy_requires_explicit_migration() -> TestResult {
+    use walgit_store::{ObjectStoreExt, PutMode};
+    let server = Server::start_with_tweak(isolated_cfg).await?;
+    server.put_repo("t", "legacy").await?;
+    let id = walgit_git::RepoId::new("t", "legacy")?;
+    let h = server.state.registry.open(&id).await?;
+    h.store()
+        .put_bytes(
+            "policy.json",
+            PROTECT_MAIN.as_bytes().to_vec(),
+            PutMode::Create,
+        )
+        .await?;
+    let err = h
+        .policy_snapshot()
+        .await
+        .expect_err("unmigrated legacy policy must fail closed");
+    assert!(err.to_string().contains("explicit administrator migration"));
+    let document = walgit_server::policy::parse_document(PROTECT_MAIN.as_bytes())?;
+    assert_eq!(walgit_server::policy::save(&h, &document).await?, 1);
+    let (effective, revision) =
+        walgit_server::policy::load_effective(&h, walgit_config::AuthMode::Token).await?;
+    assert_eq!(effective, document);
+    assert_eq!(revision.unwrap().revision, 1);
+    assert!(
+        h.store().exists("policy.json").await?,
+        "legacy evidence preserved"
+    );
     Ok(())
 }

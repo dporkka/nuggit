@@ -54,6 +54,14 @@ message Manifest {
   // refs-level sync must see the effective config without another GET; the
   // document is small (validated <= 16 KiB). History = SETTINGS log entries.
   RepoSettings settings = 12;
+  // Policy and ref publication share this manifest's CAS. Absent is an
+  // unmigrated/default repository; a present state with no JSON is a clear.
+  RepoPolicyState policy = 13;
+}
+
+message RepoPolicyState {
+  uint64 revision = 1;
+  optional string json = 2;
 }
 
 // D24: per-repository settings — a TOML document restricted to the sections a

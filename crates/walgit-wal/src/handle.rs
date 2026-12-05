@@ -934,6 +934,44 @@ impl RepoHandle {
         self.enqueue_publish(pack, txn, meta, true).await
     }
 
+    /// Publish an HTTP receive-pack decision bound to the exact policy state
+    /// it evaluated. A revision change invalidates the whole decision, even
+    /// if the JSON has been changed back to the original bytes.
+    pub async fn publish_push_policy_guarded(
+        &self,
+        pack: Option<walgit_git::IngestedPack>,
+        txn: walgit_proto::v1::RefTransaction,
+        meta: HashMap<String, String>,
+        policy: Option<walgit_proto::v1::RepoPolicyState>,
+    ) -> Result<PublishResult, WalError> {
+        self.enqueue_publish_at(pack, txn, meta, true, None, Some(policy))
+            .await
+    }
+
+    /// Read the authoritative policy state, independent of local cache TTL.
+    pub async fn policy_snapshot(
+        &self,
+    ) -> Result<Option<walgit_proto::v1::RepoPolicyState>, WalError> {
+        let manifest = crate::publish::read_manifest_fresh(&self.store)
+            .await?
+            .ok_or(WalError::NotFound)?;
+        if manifest.policy.is_none() {
+            use walgit_store::ObjectStoreExt;
+            if self.store.exists("policy.json").await? {
+                return Err(WalError::Invalid(
+                    "legacy policy.json requires explicit administrator migration".into(),
+                ));
+            }
+        }
+        Ok(manifest.policy)
+    }
+
+    /// Replace the policy (None means restore defaults), sharing the ref
+    /// publication CAS. The server validates the document before calling this.
+    pub async fn publish_policy(&self, json: Option<String>) -> Result<u64, WalError> {
+        crate::publish::publish_policy_impl(self, json).await
+    }
+
     /// Publish with an explicit entry time (history replay into the WAL): the
     /// log entry's `created_at` is `at` instead of now, validated monotonic
     /// (≥ the head entry's time; ≥ earlier explicit times in the same batch),
@@ -954,6 +992,7 @@ impl RepoHandle {
             meta,
             false,
             Some(walgit_proto::time::from_system(at)),
+            None,
         )
         .await
     }
@@ -965,7 +1004,8 @@ impl RepoHandle {
         meta: HashMap<String, String>,
         synced: bool,
     ) -> Result<PublishResult, WalError> {
-        self.enqueue_publish_at(pack, txn, meta, synced, None).await
+        self.enqueue_publish_at(pack, txn, meta, synced, None, None)
+            .await
     }
 
     async fn enqueue_publish_at(
@@ -975,6 +1015,7 @@ impl RepoHandle {
         meta: HashMap<String, String>,
         synced: bool,
         created_at: Option<prost_types::Timestamp>,
+        policy: Option<Option<walgit_proto::v1::RepoPolicyState>>,
     ) -> Result<PublishResult, WalError> {
         self.publish_waiters.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = tokio::sync::oneshot::channel();
@@ -984,6 +1025,7 @@ impl RepoHandle {
             meta,
             synced,
             created_at,
+            policy,
             response: tx,
         };
 

@@ -1,6 +1,6 @@
 //! Per-repo push policy. Language: `docs/POLICY.md`.
 //!
-//! Stored at `repos/<owner>/<repo>/policy.json` (not on the WAL). Missing policy
+//! Stored inline in the authoritative manifest (CAS). Missing policy
 //! protects destructive changes in authenticated modes. Receive-pack evaluates after ingest so
 //! force-push can use `merge-base --is-ancestor`.
 
@@ -8,10 +8,10 @@ use std::collections::{HashMap, HashSet};
 
 use serde::de::{self, Deserializer};
 use serde::{Deserialize, Serialize};
-use walgit_git::RepoId;
-use walgit_proto::keys;
+use walgit_proto::v1::RepoPolicyState;
 use walgit_proto::v1::{RefTransaction, RefUpdate};
-use walgit_store::{DynStore, GetOptions, PutBody, PutMode, StoreError};
+use walgit_store::StoreError;
+use walgit_wal::RepoHandle;
 
 // ---------------------------------------------------------------------------
 // Document
@@ -621,47 +621,27 @@ fn bypasses(p: &ProtectEffect, principal: &str, groups: &HashMap<&str, &Group>) 
 // Store / HTTP
 // ---------------------------------------------------------------------------
 
-pub fn store_key(id: &RepoId) -> String {
-    keys::policy_key(id.owner(), id.name())
-}
-
-async fn load_optional(store: &DynStore, id: &RepoId) -> Result<Option<RepoPolicy>, StoreError> {
-    let key = store_key(id);
-    match store.get(&key, GetOptions::default()).await {
-        Ok(got) => {
-            let Some((_, bytes)) = got.bytes().await? else {
-                return Err(StoreError::InvalidArgument(
-                    "unconditional policy GET returned no body".into(),
-                ));
-            };
-            parse_bytes(&bytes).map(Some)
-        }
-        Err(StoreError::NotFound { .. }) => Ok(None),
-        Err(e) => Err(e),
-    }
-}
-
-/// Load the explicitly stored policy; retained for callers inspecting raw state.
-pub async fn load(store: &DynStore, id: &RepoId) -> Result<RepoPolicy, StoreError> {
-    Ok(load_optional(store, id)
-        .await?
-        .unwrap_or_else(RepoPolicy::empty))
-}
-
-/// Effective policy for the configured authentication mode. An explicit empty
-/// policy is an administrator decision, distinct from a missing object.
+/// Return both the parsed effective policy and the exact authoritative state
+/// against which it was evaluated. Missing and explicitly cleared differ.
 pub async fn load_effective(
-    store: &DynStore,
-    id: &RepoId,
+    handle: &RepoHandle,
     mode: walgit_config::AuthMode,
-) -> Result<RepoPolicy, StoreError> {
-    Ok(load_optional(store, id).await?.unwrap_or_else(|| {
-        if mode == walgit_config::AuthMode::None {
-            RepoPolicy::empty()
-        } else {
-            RepoPolicy::secure_default()
-        }
-    }))
+) -> Result<(RepoPolicy, Option<RepoPolicyState>), StoreError> {
+    let state = handle
+        .policy_snapshot()
+        .await
+        .map_err(|e| StoreError::other(anyhow::Error::new(e)))?;
+    if state.as_ref().is_some_and(|p| p.revision == 0) {
+        return Err(StoreError::InvalidArgument(
+            "invalid manifest policy revision".into(),
+        ));
+    }
+    let policy = match state.as_ref().and_then(|p| p.json.as_ref()) {
+        Some(json) => parse_bytes(json.as_bytes())?,
+        None if mode == walgit_config::AuthMode::None => RepoPolicy::empty(),
+        None => RepoPolicy::secure_default(),
+    };
+    Ok((policy, state))
 }
 
 /// Parse + validate a policy document (Settings tab validate / dry-run).
@@ -678,23 +658,26 @@ fn parse_bytes(bytes: &[u8]) -> Result<RepoPolicy, StoreError> {
     Ok(policy)
 }
 
-pub async fn save(store: &DynStore, id: &RepoId, policy: &RepoPolicy) -> Result<(), StoreError> {
+pub async fn save(handle: &RepoHandle, policy: &RepoPolicy) -> Result<u64, StoreError> {
     policy.validate().map_err(StoreError::InvalidArgument)?;
-    let key = store_key(id);
-    let body = serde_json::to_vec_pretty(policy)
+    let json = serde_json::to_string(policy)
         .map_err(|e| StoreError::InvalidArgument(format!("encode policy: {e}")))?;
-    store
-        .put(&key, PutBody::from(body), PutMode::Overwrite.into())
-        .await?;
-    Ok(())
+    if json.len() > 64 * 1024 {
+        return Err(StoreError::InvalidArgument(
+            "policy document exceeds 64 KiB".into(),
+        ));
+    }
+    handle
+        .publish_policy(Some(json))
+        .await
+        .map_err(|e| StoreError::other(anyhow::Error::new(e)))
 }
 
-pub async fn clear(store: &DynStore, id: &RepoId) -> Result<(), StoreError> {
-    let key = store_key(id);
-    match store.delete(&key, None).await {
-        Ok(()) | Err(StoreError::NotFound { .. }) => Ok(()),
-        Err(e) => Err(e),
-    }
+pub async fn clear(handle: &RepoHandle) -> Result<u64, StoreError> {
+    handle
+        .publish_policy(None)
+        .await
+        .map_err(|e| StoreError::other(anyhow::Error::new(e)))
 }
 
 use axum::http::{HeaderMap, StatusCode};
@@ -710,8 +693,8 @@ pub async fn http_get(
     headers: &HeaderMap,
 ) -> Result<Response, ApiError> {
     let _ = st.auth.require_read(headers).await.map_err(auth_err)?;
-    ensure_repo(st, route).await?;
-    let policy = load_effective(&st.store, &route.id, st.cfg.server.auth.mode)
+    let handle = ensure_repo(st, route).await?;
+    let (policy, _) = load_effective(&handle, st.cfg.server.auth.mode)
         .await
         .map_err(store_err)?;
     let body = serde_json::to_vec_pretty(&policy)
@@ -734,12 +717,10 @@ pub async fn http_put(
     body: axum::body::Body,
 ) -> Result<Response, ApiError> {
     let _ = require_repo_admin(st, headers).await?;
-    ensure_repo(st, route).await?;
+    let handle = ensure_repo(st, route).await?;
     let bytes = crate::collect_body(body).await?;
     let policy = parse_bytes(&bytes).map_err(store_err)?;
-    save(&st.store, &route.id, &policy)
-        .await
-        .map_err(store_err)?;
+    save(&handle, &policy).await.map_err(store_err)?;
     Ok((StatusCode::NO_CONTENT, "").into_response())
 }
 
@@ -749,8 +730,8 @@ pub async fn http_delete(
     headers: &HeaderMap,
 ) -> Result<Response, ApiError> {
     let _ = require_repo_admin(st, headers).await?;
-    ensure_repo(st, route).await?;
-    clear(&st.store, &route.id).await.map_err(store_err)?;
+    let handle = ensure_repo(st, route).await?;
+    clear(&handle).await.map_err(store_err)?;
     Ok((StatusCode::NO_CONTENT, "").into_response())
 }
 
@@ -767,8 +748,11 @@ pub(crate) async fn require_repo_admin(
     }
 }
 
-async fn ensure_repo(st: &AppState, route: &RepoRoute) -> Result<(), ApiError> {
-    st.registry.open(&route.id).await.map(|_| ()).map_err(|e| {
+async fn ensure_repo(
+    st: &AppState,
+    route: &RepoRoute,
+) -> Result<std::sync::Arc<RepoHandle>, ApiError> {
+    st.registry.open(&route.id).await.map_err(|e| {
         if matches!(e, walgit_wal::WalError::NotFound) {
             ApiError::NotFound(format!("{}", route.id))
         } else {

@@ -1226,7 +1226,7 @@ async fn receive_pack_process(
 
     let unpack_result: Result<(), String> = Ok(());
 
-    let policy = crate::policy::load_effective(&st.store, &route_id, st.cfg.server.auth.mode)
+    let (policy, policy_state) = crate::policy::load_effective(handle, st.cfg.server.auth.mode)
         .await
         .map_err(|e| ApiError::Internal(format!("load policy: {e}")))?;
     let mut forces = std::collections::HashSet::<String>::new();
@@ -1263,7 +1263,7 @@ async fn receive_pack_process(
         _ => None,
     };
     let publish = handle
-        .publish_push_synced(pack_ref, txn, meta)
+        .publish_push_policy_guarded(pack_ref, txn, meta, policy_state)
         .instrument(tracing::info_span!("receive.publish"))
         .await;
     let (seq, per_ref_pub): (u64, Vec<(String, Result<(), String>)>) = match publish {
