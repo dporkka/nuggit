@@ -358,11 +358,19 @@ pub(crate) async fn download_object(
             p(n, size);
         }
     };
+    // Each invocation owns an unpublished inode in the destination directory.
+    // If an awaiting caller is cancelled, any outstanding filesystem writes
+    // can only reach that inode, never a subsequent retry's destination.
+    let parent = dest
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    let staging = tempfile::NamedTempFile::new_in(parent)?;
     if size <= CHUNK {
         let res = store.get(key, GetOptions::default()).await?;
         return match res {
             GetResult::Object { body, .. } => {
-                let mut file = tokio::fs::File::create(dest).await?;
+                let mut file = tokio::fs::File::from_std(staging.reopen()?);
                 let mut body = body;
                 while let Some(chunk) = body.next().await {
                     let chunk = chunk?;
@@ -370,6 +378,8 @@ pub(crate) async fn download_object(
                     report(chunk.len() as u64);
                 }
                 tokio::io::AsyncWriteExt::flush(&mut file).await?;
+                drop(file);
+                staging.persist(dest).map_err(|e| e.error)?;
                 Ok(())
             }
             GetResult::NotModified { .. } => {
@@ -377,64 +387,76 @@ pub(crate) async fn download_object(
             }
         };
     }
-    let file = std::fs::File::create(dest)?;
+    let file = staging.reopen()?;
     file.set_len(size)?;
     let file = std::sync::Arc::new(file);
-    let starts: Vec<u64> = (0..size).step_by(CHUNK as usize).collect();
+    let starts = (0..size).step_by(CHUNK as usize);
     let report = &report;
-    let stripes = futures::stream::iter(starts)
-        .map(|start| {
-            let file = file.clone();
-            let end = (start + CHUNK).min(size);
-            async move {
-                let res = store
-                    .get(
-                        key,
-                        GetOptions {
-                            range: Some(start..end),
-                            ..Default::default()
-                        },
-                    )
-                    .await?;
-                let body = match res {
-                    GetResult::Object { body, .. } => body,
-                    GetResult::NotModified { .. } => {
-                        return Err(WalError::Corrupt(format!("unexpected 304 for {key}")));
-                    }
-                };
-                let bytes = walgit_store::util::collect(body, (end - start) as usize).await?;
-                if bytes.len() as u64 != end - start {
-                    return Err(WalError::Corrupt(format!(
-                        "short range read for {key}: {}..{} got {}",
-                        start,
-                        end,
-                        bytes.len()
-                    )));
+    let stripes = starts.map(|start| {
+        let file = file.clone();
+        let end = (start + CHUNK).min(size);
+        async move {
+            let res = store
+                .get(
+                    key,
+                    GetOptions {
+                        range: Some(start..end),
+                        ..Default::default()
+                    },
+                )
+                .await?;
+            let body = match res {
+                GetResult::Object { body, .. } => body,
+                GetResult::NotModified { .. } => {
+                    return Err(WalError::Corrupt(format!("unexpected 304 for {key}")));
                 }
-                let n = bytes.len() as u64;
-                tokio::task::spawn_blocking(move || file.write_all_at(&bytes, start))
-                    .await
-                    .map_err(|e| WalError::Corrupt(format!("write task failed: {e}")))??;
-                report(n);
-                Ok::<(), WalError>(())
+            };
+            let bytes = walgit_store::util::collect(body, (end - start) as usize).await?;
+            if bytes.len() as u64 != end - start {
+                return Err(WalError::Corrupt(format!(
+                    "short range read for {key}: {}..{} got {}",
+                    start,
+                    end,
+                    bytes.len()
+                )));
             }
-        })
-        .buffer_unordered(PAR);
-    settle_stripes(stripes).await
+            let n = bytes.len() as u64;
+            tokio::task::spawn_blocking(move || file.write_all_at(&bytes, start))
+                .await
+                .map_err(|e| WalError::Corrupt(format!("write task failed: {e}")))??;
+            report(n);
+            Ok::<(), WalError>(())
+        }
+    });
+    settle_stripes(stripes, PAR).await?;
+    staging.persist(dest).map_err(|e| e.error)?;
+    Ok(())
 }
 
-// Never drop a stripe whose blocking write may already be running.
-async fn settle_stripes<S>(stripes: S) -> Result<(), WalError>
+// Admit at most the configured number of stripes. After the first observed
+// error, do not construct more futures, but drain already admitted writes.
+async fn settle_stripes<I>(stripes: I, parallel: usize) -> Result<(), WalError>
 where
-    S: futures::Stream<Item = Result<(), WalError>>,
+    I: IntoIterator,
+    I::Item: std::future::Future<Output = Result<(), WalError>>,
 {
-    use futures::StreamExt;
-    futures::pin_mut!(stripes);
+    use futures::{StreamExt, stream::FuturesUnordered};
+    assert!(parallel > 0);
+    let mut remaining = stripes.into_iter();
+    let mut active = FuturesUnordered::new();
+    for stripe in remaining.by_ref().take(parallel) {
+        active.push(stripe);
+    }
     let mut first_error = None;
-    while let Some(result) = stripes.next().await {
+    while let Some(result) = active.next().await {
         if let Err(error) = result {
             if first_error.is_none() {
                 first_error = Some(error);
+            }
+        }
+        if first_error.is_none() {
+            if let Some(next) = remaining.next() {
+                active.push(next);
             }
         }
     }
@@ -1036,7 +1058,6 @@ mod download_tests {
     // when another stripe fails. A retry must not race that old write.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn striped_failure_drains_blocking_write_before_retry() {
-        use futures::StreamExt;
         use std::{io::Write, sync::mpsc, time::Duration};
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("stripe.tmp");
@@ -1064,12 +1085,11 @@ mod download_tests {
                 "injected range failure".into(),
             ))
         };
-        let stripes = futures::stream::iter(vec![
+        let stripes = vec![
             futures::FutureExt::boxed(writer),
             futures::FutureExt::boxed(failure),
-        ])
-        .buffer_unordered(2);
-        let mut owner = tokio::spawn(super::settle_stripes(stripes));
+        ];
+        let mut owner = tokio::spawn(super::settle_stripes(stripes, 2));
         tokio::time::timeout(Duration::from_secs(3), wait_failed)
             .await
             .unwrap()
@@ -1088,6 +1108,71 @@ mod download_tests {
         assert!(owner.await.unwrap().is_err());
         std::fs::write(&path, b"retry").unwrap();
         assert_eq!(std::fs::read(path).unwrap(), b"retry");
+    }
+
+    #[tokio::test]
+    async fn striped_failure_stops_new_admissions() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        let admitted = Arc::new(AtomicUsize::new(0));
+        let counter = admitted.clone();
+        let stripes = (0..32).map(move |index| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            async move {
+                if index == 0 {
+                    Err(crate::error::WalError::Corrupt("injected failure".into()))
+                } else {
+                    Ok(())
+                }
+            }
+        });
+        assert!(super::settle_stripes(stripes, 2).await.is_err());
+        assert_eq!(
+            admitted.load(Ordering::SeqCst),
+            2,
+            "admitted new stripes after failure"
+        );
+    }
+
+    #[tokio::test]
+    async fn striped_cancel_preserves_destination_and_retry() {
+        use std::time::Duration;
+        use walgit_store::fault::FaultStore;
+        let size = 33 * 1024 * 1024;
+        let data = vec![0x41; size];
+        let store = MemoryStore::shared();
+        store
+            .put_bytes("p/big.pack", data.clone(), PutMode::Create)
+            .await
+            .unwrap();
+        let fault = FaultStore::new(store, "stripe-cancel", 42);
+        let prefixed = Prefixed::new(fault.clone(), "p/");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("big.pack");
+        std::fs::write(&path, b"previous valid destination").unwrap();
+        let (entered, _release) = fault.gate_next_get("big.pack");
+        let task_path = path.clone();
+        let task_store = prefixed.clone();
+        let owner = tokio::spawn(async move {
+            download_object(&task_store, "big.pack", &task_path, Some(size as u64), None).await
+        });
+        tokio::time::timeout(Duration::from_secs(5), entered)
+            .await
+            .unwrap()
+            .unwrap();
+        owner.abort();
+        assert!(owner.await.unwrap_err().is_cancelled());
+        assert!(
+            std::fs::read(&path).unwrap() == b"previous valid destination",
+            "cancelled download overwrote existing destination"
+        );
+        download_object(&prefixed, "big.pack", &path, Some(size as u64), None)
+            .await
+            .unwrap();
+        assert!(std::fs::read(&path).unwrap() == data, "retry bytes differ");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     #[tokio::test]
