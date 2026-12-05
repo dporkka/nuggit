@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use crate::error::WalError;
-use crate::store_proto::{get_message, get_message_if_changed};
+use crate::store_proto::{get_manifest, get_manifest_if_changed, get_message};
 use tracing::Instrument;
 use walgit_git::LocalRepo;
 use walgit_proto::keys;
@@ -92,14 +92,14 @@ pub(crate) async fn freshness_check(
     known: &Option<Version>,
 ) -> Result<SyncOutcome, WalError> {
     match known {
-        Some(v) => match get_message_if_changed::<Manifest>(store, keys::MANIFEST, v).await? {
+        Some(v) => match get_manifest_if_changed(store, v).await? {
             None => Ok(SyncOutcome::Unchanged),
             Some((meta, manifest)) => Ok(SyncOutcome::Changed {
                 meta_version: meta.version,
                 manifest,
             }),
         },
-        None => match get_message::<Manifest>(store, keys::MANIFEST).await? {
+        None => match get_manifest(store).await? {
             None => Err(WalError::NotFound),
             Some((meta, manifest)) => Ok(SyncOutcome::Changed {
                 meta_version: meta.version,

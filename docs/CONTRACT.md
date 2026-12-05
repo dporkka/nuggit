@@ -291,3 +291,8 @@ where configured. Do not derive scheduling behavior from this interface catalog.
 `repo create|list|info` | `wal ls|show|materialize --at-seq` | `synth --out DIR --size s|m|l [--commits N --files M]`
 | `import --from GITDIR owner/name` | `config check|dump`. Also `Containerfile`, `compose.yaml` (rustfs +
 walgit), `justfile`, `walgit.example.toml`, `tests/e2e.sh` (real git vs. server on memory store and on rustfs).
+
+
+Manifest v2 is an envelope plus a protobuf payload, not a directly decodable
+protobuf object. Use `walgit_proto::manifest::{decode,encode}` for authoritative
+manifest reads/writes. See the offline compatibility migration in POLICY.md.

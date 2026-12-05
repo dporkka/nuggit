@@ -889,12 +889,7 @@ impl RepoHandle {
         .await;
 
         // Read manifest fresh
-        let (meta, manifest) = match crate::store_proto::get_message::<Manifest>(
-            &self.store,
-            walgit_proto::keys::MANIFEST,
-        )
-        .await?
-        {
+        let (meta, manifest) = match crate::store_proto::get_manifest(&self.store).await? {
             Some((m, manifest)) => (m, manifest),
             None => return Err(WalError::NotFound),
         };

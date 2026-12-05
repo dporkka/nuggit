@@ -269,3 +269,30 @@ envelope; they will not change a verdict until this document says they do.
 
 The file should be boring: named rules, one match grammar, a closed set of
 effects, combination you can recite without opening the parser.
+
+
+### Manifest v2 compatibility fence
+
+The authoritative manifest now uses an incompatible wire envelope: a leading
+invalid protobuf field tag, a magic/version prefix, then the v2 protobuf.
+Legacy raw decoders cannot parse it; v2 readers reject raw v1 and unknown
+envelopes. This is stronger than a version number that pre-fence readers ignore.
+Normal serving, synchronization, import, checkpoint and publication paths do not
+silently adopt raw v1. An old cached conditional writer using a pre-migration
+object version cannot commit across the migration CAS.
+
+**Not a substitute for storage access control.** An old process with direct
+bucket credentials can still issue unconditional operations, including an
+already-started delete. Before cutover, stop every old writer and maintainer,
+revoke their write/delete credentials, verify a quiescent backup, and record the
+exact object version. Use a new credential generation scoped to the migration
+and new writers. Only then may an operator invoke
+`walgit repo migrate-manifest OWNER/REPO --expected-version VERSION --confirm-writers-fenced`.
+The command verifies identity, raw v1 format, and the expected version; it
+publishes v2 with a conditional update, preserves policy/ref/WAL/checkpoint/pack
+state, and increments the manifest revision. It never rewrites a v2 or changed
+manifest. The confirmation is an operator assertion, not proof of IAM revocation.
+Migrate all repositories before starting the v2 service; invalidate local caches
+and verify cold reconstruction. Rollback requires a separately verified backup
+and fenced credentials, not automatic downgrade. No production migration is
+performed by acceptance fixtures.

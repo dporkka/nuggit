@@ -91,6 +91,36 @@ pub async fn run(action: RepoAction, cfg: &Arc<Config>) -> Result<()> {
                 );
             }
         }
+        RepoAction::MigrateManifest {
+            repo,
+            expected_version,
+            confirm_writers_fenced,
+        } => {
+            if !confirm_writers_fenced {
+                bail!("offline migration requires --confirm-writers-fenced");
+            }
+            let id = repo_id(&repo)?;
+            use walgit_store::{ObjectStoreExt, Prefixed, PutMode};
+            let scoped = Prefixed::new(store.clone(), id.store_prefix());
+            let (meta, raw) = scoped
+                .get_bytes(walgit_proto::keys::MANIFEST)
+                .await?
+                .ok_or_else(|| anyhow::anyhow!("manifest missing"))?;
+            if meta.version.as_str() != expected_version {
+                bail!("manifest version changed; revalidate backup");
+            }
+            let mut upgraded = walgit_proto::manifest::upgrade_legacy(&raw, &id.to_string())?;
+            upgraded.updated_at = Some(walgit_proto::time::now());
+            upgraded.writer = "offline-manifest-migration".into();
+            scoped
+                .put_bytes(
+                    walgit_proto::keys::MANIFEST,
+                    walgit_proto::manifest::encode(&upgraded),
+                    PutMode::Update(meta.version),
+                )
+                .await?;
+            println_kv("manifest_format", upgraded.format_version);
+        }
         RepoAction::Policy { action } => policy(action, &registry, cfg.server.auth.mode).await?,
         RepoAction::Settings { .. } => unreachable!(),
     }

@@ -6,7 +6,6 @@ use std::time::Instant;
 
 use dashmap::DashMap;
 use futures::StreamExt;
-use prost::Message;
 use walgit_git::{LocalRepo, ObjectFormat, RepoId};
 use walgit_proto::WAL_FORMAT_VERSION;
 use walgit_proto::keys;
@@ -16,7 +15,7 @@ use walgit_store::{DynStore, ObjectStore, Prefixed, PutBody, PutMode, StoreError
 use crate::error::WalError;
 use crate::handle::RepoHandle;
 use crate::state::{RepoState, load_state, save_state};
-use crate::store_proto::get_message;
+use crate::store_proto::get_manifest;
 
 pub struct Registry {
     store: DynStore,
@@ -95,7 +94,7 @@ impl Registry {
         let prefixed = Prefixed::new(self.store.clone(), prefix);
 
         // Read manifest (NotFound if absent)
-        let (meta, manifest) = match get_message::<Manifest>(&prefixed, keys::MANIFEST).await? {
+        let (meta, manifest) = match get_manifest(&prefixed).await? {
             Some(v) => v,
             None => return Err(WalError::NotFound),
         };
@@ -147,19 +146,14 @@ impl Registry {
     /// Other instances notice on their next freshness check (manifest GET -> 404).
     pub async fn delete(&self, id: &RepoId) -> Result<(), WalError> {
         let prefixed = Prefixed::new(self.store.clone(), id.store_prefix());
-        if get_message::<Manifest>(&prefixed, keys::MANIFEST)
-            .await?
-            .is_none()
-        {
-            return Err(WalError::NotFound);
-        }
+        let (meta, _) = get_manifest(&prefixed).await?.ok_or(WalError::NotFound)?;
         // Drop the handle first so no request on this instance publishes into a
         // prefix that is being removed; in-flight requests hold their own Arc.
         self.repos.remove(id);
         self.invalidate_listing();
         // Manifest first: it is the linearization point, so the repo disappears
         // atomically for readers; remaining objects are unreferenced garbage.
-        prefixed.delete(keys::MANIFEST, None).await?;
+        prefixed.delete(keys::MANIFEST, Some(meta.version)).await?;
         let mut after: Option<String> = None;
         loop {
             let mut stream = prefixed.list("", after.as_deref());
@@ -218,7 +212,7 @@ impl Registry {
             policy: None,
         };
 
-        let buf = manifest.encode_to_vec();
+        let buf = walgit_proto::manifest::encode(&manifest);
         match prefixed
             .put(
                 keys::MANIFEST,

@@ -277,7 +277,7 @@ impl Cluster {
             .get_bytes(&key)
             .await?
             .ok_or_else(|| anyhow!("manifest missing in truth"))?;
-        Ok(Manifest::decode(b)?)
+        Ok(walgit_proto::manifest::decode(&b)?)
     }
     fn dump_traces(&self) -> String {
         let mut s = String::new();

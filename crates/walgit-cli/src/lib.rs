@@ -270,7 +270,18 @@ enum RepoAction {
         /// `owner/name`.
         repo: String,
     },
-    /// Per-repo push policy (`policy.json` in the bucket).
+    /// Offline upgrade of a v1 manifest after fencing ALL old bucket writers.
+    MigrateManifest {
+        /// owner/name.
+        repo: String,
+        /// Exact object version observed during the verified offline backup.
+        #[arg(long)]
+        expected_version: String,
+        /// Confirm old writer credentials are revoked and all writers stopped.
+        #[arg(long)]
+        confirm_writers_fenced: bool,
+    },
+    /// Per-repo push policy (revisioned in the manifest).
     Policy {
         #[command(subcommand)]
         action: PolicyAction,

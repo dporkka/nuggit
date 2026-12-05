@@ -650,3 +650,162 @@ async fn legacy_external_policy_requires_explicit_migration() -> TestResult {
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn new_manifest_rejects_legacy_unframed_decoder() -> TestResult {
+    use walgit_store::ObjectStoreExt;
+    let server = Server::start_with_tweak(isolated_cfg).await?;
+    server.put_repo("t", "compat").await?;
+    let id = walgit_git::RepoId::new("t", "compat")?;
+    let h = server.state.registry.open(&id).await?;
+    let (_, raw) = h.store().get_bytes("manifest.pb").await?.expect("manifest");
+    assert!(
+        <walgit_proto::v1::Manifest as prost::Message>::decode(raw.as_ref()).is_err(),
+        "pre-fence protobuf reader can decode and rewrite this manifest"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn legacy_manifest_migration_rejects_stale_writer() -> TestResult {
+    use prost::Message;
+    use walgit_store::{ObjectStoreExt, PutMode};
+    let server = Server::start_with_tweak(isolated_cfg).await?;
+    let id = walgit_git::RepoId::new("t", "legacy-wire")?;
+    let scoped = walgit_store::Prefixed::new(server.store.clone(), id.store_prefix());
+    let legacy = walgit_proto::v1::Manifest {
+        format_version: 1,
+        repo: id.to_string(),
+        object_format: "sha1".into(),
+        revision: 3,
+        policy: Some(walgit_proto::v1::RepoPolicyState {
+            revision: 1,
+            json: Some(PROTECT_MAIN.into()),
+        }),
+        ..Default::default()
+    };
+    let raw = legacy.encode_to_vec();
+    let meta = scoped
+        .put_bytes("manifest.pb", raw.clone(), PutMode::Create)
+        .await?;
+    assert!(
+        server.state.registry.open(&id).await.is_err(),
+        "normal v2 open must fail closed"
+    );
+    let upgraded = walgit_proto::manifest::upgrade_legacy(&raw, &id.to_string())?;
+    let migrated = scoped
+        .put_bytes(
+            "manifest.pb",
+            walgit_proto::manifest::encode(&upgraded),
+            PutMode::Update(meta.version.clone()),
+        )
+        .await?;
+    assert_ne!(migrated.version, meta.version);
+    assert!(matches!(
+        scoped
+            .put_bytes("manifest.pb", raw, PutMode::Update(meta.version))
+            .await,
+        Err(walgit_store::StoreError::PreconditionFailed { .. })
+    ));
+    let h = server.state.registry.open(&id).await?;
+    assert_eq!(h.policy_snapshot().await?, legacy.policy);
+    assert_eq!(h.manifest().revision, 4);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn policy_revocation_survives_maintenance_cas_retries() -> TestResult {
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+    for operation in ["checkpoint", "annotation", "compaction"] {
+        let truth = walgit_store::memory::MemoryStore::shared();
+        let gate = gate_link(truth.clone());
+        let config = |c: &mut walgit_config::Config| {
+            isolated_cfg(c);
+            c.git.commit_graph = false;
+        };
+        let writer = Server::start_with_link(truth.clone(), gate.clone(), config).await?;
+        let admin = Server::start_with_store_and_tweak(truth, config).await?;
+        writer.put_repo("t", operation).await?;
+        let src = TestRepo::synthetic(1, 1)?;
+        git_in(&src, &["branch", "-M", "main"])?;
+        let url = writer.repo_url("t", operation);
+        git_in(&src, &["push", &url, "main"])?;
+        git_in(&src, &["commit", "--allow-empty", "-m", "second"])?;
+        git_in(&src, &["push", &url, "main"])?;
+        let refs = admin.ls_remote("t", operation).await?;
+        let id = walgit_git::RepoId::new("t", operation)?;
+        let h = writer.state.registry.open(&id).await?;
+        drop(h.sync().await?);
+        let policy = format!("{}/t/{operation}/policy", admin.base_url);
+        let client = reqwest::Client::new();
+        assert_eq!(
+            client
+                .put(&policy)
+                .body(r#"{"version":1,"rules":[]}"#)
+                .send()
+                .await?
+                .status(),
+            204
+        );
+        drop(h.sync_refs().await?);
+        let maint = h.clone();
+        let task = match operation {
+            "checkpoint" => {
+                gate.armed.store(true, Ordering::SeqCst);
+                tokio::spawn(async move { maint.write_checkpoint().await.map(|_| ()) })
+            }
+            "annotation" => {
+                let pack = h.manifest().packs[0].clone();
+                let checksum = gix_hash::ObjectId::from_hex(pack.checksum.as_bytes())?;
+                h.local().write_pack_commit_graph(&checksum, false).await?;
+                let side = h
+                    .local()
+                    .pack_path(&checksum)
+                    .with_extension("commit-graph");
+                gate.armed.store(true, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    maint
+                        .annotate_pack(&pack.checksum, None, None, Some(side))
+                        .await
+                        .map(|_| ())
+                })
+            }
+            "compaction" => {
+                let r = h
+                    .local()
+                    .repack(walgit_git::RepackOptions {
+                        mode: walgit_git::RepackMode::Full,
+                        write_bitmap: false,
+                        write_midx: false,
+                        keep: vec![],
+                    })
+                    .await?;
+                let pack = r.new_packs[0].clone();
+                gate.armed.store(true, Ordering::SeqCst);
+                tokio::spawn(
+                    async move { maint.publish_compact(pack, r.removed, 2).await.map(|_| ()) },
+                )
+            }
+            _ => unreachable!(),
+        };
+        let entered = tokio::time::timeout(Duration::from_secs(15), gate.entered.notified()).await;
+        if entered.is_err() {
+            gate.resume.notify_one();
+        }
+        entered?;
+        let revoke = client.put(&policy).body(PROTECT_MAIN).send().await;
+        gate.resume.notify_one();
+        assert_eq!(revoke?.status(), 204);
+        tokio::time::timeout(Duration::from_secs(20), task).await???;
+        let state = h.policy_snapshot().await?.expect("policy");
+        assert_eq!(state.revision, 2, "{operation} overwrote the revocation");
+        assert_eq!(
+            walgit_server::policy::parse_document(state.json.as_ref().unwrap().as_bytes())?,
+            walgit_server::policy::parse_document(PROTECT_MAIN.as_bytes())?
+        );
+        assert_eq!(admin.ls_remote("t", operation).await?, refs);
+        eprintln!("maintenance {operation}: committed policy revision 2 retained");
+    }
+    Ok(())
+}
