@@ -61,6 +61,7 @@ anonymous_read = true             # must be false in oidc mode
 # audiences = []                           # oidc: `aud` values accepted on bearer ID tokens clients mint themselves;
 #                                          #       the configured web client is always accepted
 # trusted_forwarders = []                  # principals allowed to set X-Walgit-Principal (a front in front of a push broker)
+# repo_admins = ["alice"]                  # exact write-enabled principals; empty denies HTTP policy/settings changes and repo deletion
 
 [store]
 backend = "s3"                    # "s3" (AWS, MinIO, rustfs, R2, Ceph, …) | "gcs" | "memory" (tests)

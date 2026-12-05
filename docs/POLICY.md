@@ -29,8 +29,21 @@ Leave out anything receive-pack cannot enforce: required reviews, required CI,
 “must go through a PR.” Those are merge-queue rules. Putting them in the push
 file just lies.
 
-Missing file / empty `rules` = allow-all (anyone with write may move any
-ref). That is the only implicit default.
+In authenticated (`token`/`oidc`) mode, a missing policy protects deletion and force-push
+of every `refs/**` reference. Fast-forward updates and creation remain allowed for
+write-authorized principals. An explicitly installed empty `rules` document allows all
+write-authorized ref operations; clearing that document restores the secure default.
+Loopback-only `none` mode retains the permissive development default.
+
+HTTP policy/settings mutation and repository deletion require both write authority and
+an exact principal in `server.auth.repo_admins` (default empty in authenticated modes).
+The direct object-store CLI is an operator surface and requires separately controlled
+storage credentials. Existing deployments must configure administrator principals on
+every serving instance before using these HTTP operations. This is not repository RBAC.
+
+Policy reads and manifest publication are still separate object-store operations.
+Concurrent policy revocation is not yet linearized with the manifest CAS; do not
+represent these controls as a complete multi-writer policy fence.
 
 ## Envelope
 

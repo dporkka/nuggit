@@ -1,7 +1,7 @@
 //! Per-repo push policy. Language: `docs/POLICY.md`.
 //!
-//! Stored at `repos/<owner>/<repo>/policy.json` (not on the WAL). Missing file
-//! = empty rules = allow-all. Receive-pack evaluates after ingest so
+//! Stored at `repos/<owner>/<repo>/policy.json` (not on the WAL). Missing policy
+//! protects destructive changes in authenticated modes. Receive-pack evaluates after ingest so
 //! force-push can use `merge-base --is-ancestor`.
 
 use std::collections::{HashMap, HashSet};
@@ -155,6 +155,33 @@ impl RepoPolicy {
             groups: Vec::new(),
             rules: Vec::new(),
             comment: None,
+        }
+    }
+
+    /// Authenticated servers protect destructive changes until an authorized
+    /// administrator deliberately installs an explicit policy.
+    pub fn secure_default() -> Self {
+        Self {
+            rules: vec![Rule {
+                name: "default-protect-destructive".into(),
+                match_: Match {
+                    refs: vec!["refs/**".into()],
+                    ..Default::default()
+                },
+                effect: Effect {
+                    protect: Some(ProtectEffect {
+                        restricts: Some(vec![Restrict::Delete, Restrict::ForcePush]),
+                        bypass: vec![],
+                        comment: None,
+                    }),
+                    history: None,
+                    size: None,
+                    comment: None,
+                },
+                mode: None,
+                comment: None,
+            }],
+            ..Self::empty()
         }
     }
 
@@ -598,18 +625,43 @@ pub fn store_key(id: &RepoId) -> String {
     keys::policy_key(id.owner(), id.name())
 }
 
-pub async fn load(store: &DynStore, id: &RepoId) -> Result<RepoPolicy, StoreError> {
+async fn load_optional(store: &DynStore, id: &RepoId) -> Result<Option<RepoPolicy>, StoreError> {
     let key = store_key(id);
     match store.get(&key, GetOptions::default()).await {
         Ok(got) => {
             let Some((_, bytes)) = got.bytes().await? else {
-                return Ok(RepoPolicy::empty());
+                return Err(StoreError::InvalidArgument(
+                    "unconditional policy GET returned no body".into(),
+                ));
             };
-            parse_bytes(&bytes)
+            parse_bytes(&bytes).map(Some)
         }
-        Err(StoreError::NotFound { .. }) => Ok(RepoPolicy::empty()),
+        Err(StoreError::NotFound { .. }) => Ok(None),
         Err(e) => Err(e),
     }
+}
+
+/// Load the explicitly stored policy; retained for callers inspecting raw state.
+pub async fn load(store: &DynStore, id: &RepoId) -> Result<RepoPolicy, StoreError> {
+    Ok(load_optional(store, id)
+        .await?
+        .unwrap_or_else(RepoPolicy::empty))
+}
+
+/// Effective policy for the configured authentication mode. An explicit empty
+/// policy is an administrator decision, distinct from a missing object.
+pub async fn load_effective(
+    store: &DynStore,
+    id: &RepoId,
+    mode: walgit_config::AuthMode,
+) -> Result<RepoPolicy, StoreError> {
+    Ok(load_optional(store, id).await?.unwrap_or_else(|| {
+        if mode == walgit_config::AuthMode::None {
+            RepoPolicy::empty()
+        } else {
+            RepoPolicy::secure_default()
+        }
+    }))
 }
 
 /// Parse + validate a policy document (Settings tab validate / dry-run).
@@ -659,7 +711,9 @@ pub async fn http_get(
 ) -> Result<Response, ApiError> {
     let _ = st.auth.require_read(headers).await.map_err(auth_err)?;
     ensure_repo(st, route).await?;
-    let policy = load(&st.store, &route.id).await.map_err(store_err)?;
+    let policy = load_effective(&st.store, &route.id, st.cfg.server.auth.mode)
+        .await
+        .map_err(store_err)?;
     let body = serde_json::to_vec_pretty(&policy)
         .map_err(|e| ApiError::Internal(format!("encode policy: {e}")))?;
     Ok((
@@ -679,7 +733,7 @@ pub async fn http_put(
     headers: &HeaderMap,
     body: axum::body::Body,
 ) -> Result<Response, ApiError> {
-    let _ = st.auth.require_write(headers).await.map_err(auth_err)?;
+    let _ = require_repo_admin(st, headers).await?;
     ensure_repo(st, route).await?;
     let bytes = crate::collect_body(body).await?;
     let policy = parse_bytes(&bytes).map_err(store_err)?;
@@ -694,10 +748,23 @@ pub async fn http_delete(
     route: &RepoRoute,
     headers: &HeaderMap,
 ) -> Result<Response, ApiError> {
-    let _ = st.auth.require_write(headers).await.map_err(auth_err)?;
+    let _ = require_repo_admin(st, headers).await?;
     ensure_repo(st, route).await?;
     clear(&st.store, &route.id).await.map_err(store_err)?;
     Ok((StatusCode::NO_CONTENT, "").into_response())
+}
+
+/// Separate repository administration from ordinary authenticated writes.
+pub(crate) async fn require_repo_admin(
+    st: &AppState,
+    headers: &HeaderMap,
+) -> Result<crate::auth::Principal, ApiError> {
+    let principal = st.auth.require_write(headers).await.map_err(auth_err)?;
+    if st.cfg.server.auth.permits_repo_admin(&principal.name) {
+        Ok(principal)
+    } else {
+        Err(ApiError::Forbidden)
+    }
 }
 
 async fn ensure_repo(st: &AppState, route: &RepoRoute) -> Result<(), ApiError> {

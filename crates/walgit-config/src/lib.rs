@@ -159,6 +159,9 @@ pub struct AuthConfig {
     /// server — the host that fronts a push broker. Names as they authenticate here (a static
     /// token's `principal`, or an email).
     pub trusted_forwarders: Vec<String>,
+    /// Exact authenticated principals permitted to mutate repository policies/settings or delete repositories.
+    /// Empty denies these HTTP operations in token and OIDC modes.
+    pub repo_admins: Vec<String>,
     /// HMAC key for the browser session cookie and for walgit-issued access tokens
     /// (`oidc` mode). Unset = cookie sessions and issued tokens off. When set, must be ≥ 32
     /// bytes; shared by every host that answers a browser.
@@ -1019,6 +1022,13 @@ impl Default for ServerConfig {
         }
     }
 }
+impl AuthConfig {
+    /// The caller must separately authenticate and possess write authority.
+    pub fn permits_repo_admin(&self, principal: &str) -> bool {
+        self.mode == AuthMode::None || self.repo_admins.iter().any(|name| name == principal)
+    }
+}
+
 impl Default for AuthConfig {
     fn default() -> Self {
         AuthConfig {
@@ -1031,6 +1041,7 @@ impl Default for AuthConfig {
             audiences: vec![],
             write_domains: None,
             trusted_forwarders: vec![],
+            repo_admins: vec![],
             session_secret: None,
             session_ttl: Duration::from_secs(30 * 24 * 3600),
             access_token_ttl: Duration::from_secs(90 * 24 * 3600),
@@ -1441,6 +1452,12 @@ impl Config {
             anyhow::ensure!(
                 !a.tokens.is_empty(),
                 "server.auth.tokens must list at least one token in token mode"
+            );
+        }
+        for name in &a.repo_admins {
+            anyhow::ensure!(
+                !name.is_empty() && name.trim() == name,
+                "server.auth.repo_admins entries must be non-empty exact principal names"
             );
         }
         for t in &a.tokens {
