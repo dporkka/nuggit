@@ -334,7 +334,7 @@ pub(crate) async fn download_object(
     known_size: Option<u64>,
     progress: Option<ProgressFn<'_>>,
 ) -> Result<(), WalError> {
-    use futures::{StreamExt, TryStreamExt};
+    use futures::StreamExt;
     use std::os::unix::fs::FileExt;
     const CHUNK: u64 = 32 * 1024 * 1024;
     // 16 stripes in flight: one gRPC stream tops out around 10–20 MB/s from
@@ -382,7 +382,7 @@ pub(crate) async fn download_object(
     let file = std::sync::Arc::new(file);
     let starts: Vec<u64> = (0..size).step_by(CHUNK as usize).collect();
     let report = &report;
-    futures::stream::iter(starts)
+    let stripes = futures::stream::iter(starts)
         .map(|start| {
             let file = file.clone();
             let end = (start + CHUNK).min(size);
@@ -419,10 +419,29 @@ pub(crate) async fn download_object(
                 Ok::<(), WalError>(())
             }
         })
-        .buffer_unordered(PAR)
-        .try_collect::<Vec<()>>()
-        .await?;
-    Ok(())
+        .buffer_unordered(PAR);
+    settle_stripes(stripes).await
+}
+
+// Never drop a stripe whose blocking write may already be running.
+async fn settle_stripes<S>(stripes: S) -> Result<(), WalError>
+where
+    S: futures::Stream<Item = Result<(), WalError>>,
+{
+    use futures::StreamExt;
+    futures::pin_mut!(stripes);
+    let mut first_error = None;
+    while let Some(result) = stripes.next().await {
+        if let Err(error) = result {
+            if first_error.is_none() {
+                first_error = Some(error);
+            }
+        }
+    }
+    match first_error {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
 }
 
 /// Apply the delta between the current local state and the new manifest.
@@ -1012,6 +1031,64 @@ pub(crate) async fn materialize_from_scratch(
 mod download_tests {
     use super::download_object;
     use walgit_store::{ObjectStoreExt, Prefixed, PutMode, memory::MemoryStore};
+
+    // A successful stripe may already be in a blocking filesystem write
+    // when another stripe fails. A retry must not race that old write.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn striped_failure_drains_blocking_write_before_retry() {
+        use futures::StreamExt;
+        use std::{io::Write, sync::mpsc, time::Duration};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("stripe.tmp");
+        let (entered, wait_entered) = tokio::sync::oneshot::channel();
+        let (release, wait_release) = mpsc::channel();
+        let (failed, wait_failed) = tokio::sync::oneshot::channel();
+        let (written, wait_written) = tokio::sync::oneshot::channel();
+        let write_path = path.clone();
+        let writer = async move {
+            tokio::task::spawn_blocking(move || {
+                let _ = entered.send(());
+                wait_release.recv_timeout(Duration::from_secs(5)).unwrap();
+                let mut f = std::fs::File::create(write_path).unwrap();
+                f.write_all(b"old stripe").unwrap();
+                let _ = written.send(());
+            })
+            .await
+            .unwrap();
+            Ok(())
+        };
+        let failure = async move {
+            wait_entered.await.unwrap();
+            let _ = failed.send(());
+            Err(crate::error::WalError::Corrupt(
+                "injected range failure".into(),
+            ))
+        };
+        let stripes = futures::stream::iter(vec![
+            futures::FutureExt::boxed(writer),
+            futures::FutureExt::boxed(failure),
+        ])
+        .buffer_unordered(2);
+        let mut owner = tokio::spawn(super::settle_stripes(stripes));
+        tokio::time::timeout(Duration::from_secs(3), wait_failed)
+            .await
+            .unwrap()
+            .unwrap();
+        let premature = tokio::time::timeout(Duration::from_millis(100), &mut owner).await;
+        // Always release and join the actual blocking write even on RED.
+        release.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(3), wait_written)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            premature.is_err(),
+            "striped transfer returned before blocking write settled"
+        );
+        assert!(owner.await.unwrap().is_err());
+        std::fs::write(&path, b"retry").unwrap();
+        assert_eq!(std::fs::read(path).unwrap(), b"retry");
+    }
 
     #[tokio::test]
     async fn striped_download_matches_source() {
