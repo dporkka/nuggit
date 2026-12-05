@@ -364,11 +364,18 @@ impl ObjectStore for S3Store {
             builder = builder.content_type(ct);
         }
 
-        let result = builder
-            .customize()
-            .config_override(transfer_config(len))
-            .send()
-            .await;
+        // A lost response to a conditional PUT is ambiguous: a hidden SDK
+        // retry may receive 412 after our first attempt actually committed.
+        // The WAL must reconcile the original outcome against the manifest;
+        // it must not see that replay's 412 as proof that its segment lost.
+        let config = transfer_config(len);
+        let config = if matches!(opts.mode, PutMode::Overwrite) {
+            config
+        } else {
+            config
+                .retry_config(aws_smithy_types::retry::RetryConfig::standard().with_max_attempts(1))
+        };
+        let result = builder.customize().config_override(config).send().await;
         match result {
             Ok(resp) => {
                 let etag = resp.e_tag().map(|s| s.trim_matches('"').to_owned());
@@ -978,6 +985,197 @@ mod streaming_deadline_tests {
             let _ = wait.await;
         });
         (url, release)
+    }
+
+    // A backend can apply a conditional write and return a transient error.
+    // Replaying the same precondition at SDK level can mask that ambiguity
+    // with a 412, which the WAL interprets as definite non-commit.
+    #[tokio::test]
+    async fn conditional_put_does_not_mask_ambiguous_first_response() {
+        use axum::{Router, http::StatusCode, response::IntoResponse, routing::any};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let counter = attempts.clone();
+        let app = Router::new().fallback(any(move |req: axum::extract::Request| {
+            let counter = counter.clone();
+            async move {
+                if req.method() == axum::http::Method::HEAD {
+                    return (StatusCode::OK, [("etag", "\"landed\"")], "").into_response();
+                }
+                assert_eq!(req.method(), axum::http::Method::PUT);
+                assert!(req.headers().contains_key("if-match"));
+                let _body = axum::body::to_bytes(req.into_body(), 1024).await.unwrap();
+                let n = counter.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    (StatusCode::INTERNAL_SERVER_ERROR, "<Error><Code>InternalError</Code><Message>response lost after commit</Message></Error>").into_response()
+                } else {
+                    (StatusCode::PRECONDITION_FAILED, "<Error><Code>PreconditionFailed</Code><Message>already applied</Message></Error>").into_response()
+                }
+            }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = S3Client::from_conf(
+            aws_sdk_s3::Config::builder()
+                .region(aws_sdk_s3::config::Region::new("us-east-1"))
+                .credentials_provider(Credentials::new(
+                    "fixture",
+                    "fixture-local",
+                    None,
+                    None,
+                    "fixture",
+                ))
+                .endpoint_url(endpoint)
+                .force_path_style(true)
+                .behavior_version_latest()
+                .retry_config(aws_smithy_types::retry::RetryConfig::standard().with_max_attempts(2))
+                .timeout_config(sdk_deadlines(Duration::from_secs(5)))
+                .build(),
+        );
+        let store = S3Store {
+            client,
+            bucket: "fixture".into(),
+            http: streaming_http(Duration::from_secs(1)).unwrap(),
+            multipart_threshold: u64::MAX,
+            multipart_part_size: 32 * 1024 * 1024,
+        };
+        let result = tokio::time::timeout(
+            Duration::from_secs(8),
+            crate::ObjectStoreExt::put_bytes(
+                &store,
+                "manifest.pb",
+                b"new manifest".to_vec(),
+                PutMode::Update(Version::new("old")),
+            ),
+        )
+        .await
+        .unwrap();
+        server.abort();
+        let error = result.expect_err("ambiguous write must not be acknowledged");
+        assert!(
+            !error.is_precondition_failed(),
+            "SDK masked ambiguous write as definite 412: {error}"
+        );
+        assert_eq!(
+            attempts.load(Ordering::SeqCst),
+            1,
+            "conditional write replayed"
+        );
+    }
+
+    #[tokio::test]
+    async fn multipart_create_stall_is_bounded_by_sdk_deadline() {
+        let (url, _release) = stalled_peer(false).await;
+        let client = S3Client::from_conf(
+            aws_sdk_s3::Config::builder()
+                .region(aws_sdk_s3::config::Region::new("us-east-1"))
+                .credentials_provider(Credentials::new(
+                    "fixture",
+                    "fixture-local",
+                    None,
+                    None,
+                    "fixture",
+                ))
+                .endpoint_url(url.strip_suffix("/pack").unwrap())
+                .force_path_style(true)
+                .behavior_version_latest()
+                .retry_config(aws_smithy_types::retry::RetryConfig::standard().with_max_attempts(1))
+                .timeout_config(sdk_deadlines(Duration::from_millis(150)))
+                .build(),
+        );
+        let store = S3Store {
+            client,
+            bucket: "fixture".into(),
+            http: streaming_http(Duration::from_secs(1)).unwrap(),
+            multipart_threshold: 1,
+            multipart_part_size: 5 * 1024 * 1024,
+        };
+        let result = tokio::time::timeout(
+            Duration::from_secs(3),
+            crate::ObjectStoreExt::put_bytes(&store, "pack", vec![1, 2], PutMode::Overwrite),
+        )
+        .await
+        .expect("multipart create exceeded outer deadline");
+        let error = result.expect_err("stalled multipart unexpectedly succeeded");
+        assert!(error.to_string().contains("s3 create multipart"), "{error}");
+    }
+
+    // Exercise the SDK's per-request override used by multipart transfer
+    // operations with a short test-only deadline against a stalled peer.
+    #[tokio::test]
+    async fn multipart_part_and_completion_accept_operation_deadline_override() {
+        for completion in [false, true] {
+            let (url, _release) = stalled_peer(false).await;
+            let client = S3Client::from_conf(
+                aws_sdk_s3::Config::builder()
+                    .region(aws_sdk_s3::config::Region::new("us-east-1"))
+                    .credentials_provider(Credentials::new(
+                        "fixture",
+                        "fixture-local",
+                        None,
+                        None,
+                        "fixture",
+                    ))
+                    .endpoint_url(url.strip_suffix("/pack").unwrap())
+                    .force_path_style(true)
+                    .behavior_version_latest()
+                    .retry_config(
+                        aws_smithy_types::retry::RetryConfig::standard().with_max_attempts(1),
+                    )
+                    .timeout_config(sdk_deadlines(Duration::from_secs(60)))
+                    .build(),
+            );
+            let override_config = aws_sdk_s3::Config::builder()
+                .timeout_config(sdk_deadlines(Duration::from_millis(150)));
+            if completion {
+                let error = tokio::time::timeout(
+                    Duration::from_secs(3),
+                    client
+                        .complete_multipart_upload()
+                        .bucket("fixture")
+                        .key("pack")
+                        .upload_id("fixture-upload")
+                        .multipart_upload(
+                            aws_sdk_s3::types::CompletedMultipartUpload::builder().build(),
+                        )
+                        .customize()
+                        .config_override(override_config)
+                        .send(),
+                )
+                .await
+                .expect("multipart completion exceeded override deadline")
+                .expect_err("stalled completion succeeded");
+                assert!(
+                    matches!(error, aws_sdk_s3::error::SdkError::TimeoutError(_)),
+                    "{error:?}"
+                );
+            } else {
+                let error = tokio::time::timeout(
+                    Duration::from_secs(3),
+                    client
+                        .upload_part()
+                        .bucket("fixture")
+                        .key("pack")
+                        .upload_id("fixture-upload")
+                        .part_number(1)
+                        .body(S3ByteStream::from(Bytes::from_static(b"fixture")))
+                        .customize()
+                        .config_override(override_config)
+                        .send(),
+                )
+                .await
+                .expect("multipart part exceeded override deadline")
+                .expect_err("stalled part succeeded");
+                assert!(
+                    matches!(error, aws_sdk_s3::error::SdkError::TimeoutError(_)),
+                    "{error:?}"
+                );
+            }
+        }
     }
 
     #[test]
