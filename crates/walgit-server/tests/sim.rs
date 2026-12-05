@@ -2916,3 +2916,56 @@ async fn materialize_request_abort_preserves_worker_ownership() -> Result<()> {
     check_truth(&c, std::slice::from_ref(&p)).await?;
     Ok(())
 }
+
+/// The task and pack lock cannot be released on the first failed download
+/// while successful siblings are still writing into the local repository.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn materialize_drains_pack_children_on_error() -> Result<()> {
+    let mut c = Cluster::new(71232, 1).await?;
+    let mut p = Pusher::new(0);
+    for _ in 0..2 {
+        ensure!(
+            p.push_once(&c.instances[0], &c.id, Duration::from_secs(10))
+                .await?
+        );
+    }
+    let manifest = c.truth_manifest().await?;
+    ensure!(manifest.packs.len() == 2);
+    let first = &manifest.packs[0].checksum;
+    let second = &manifest.packs[1].checksum;
+    let j = c.add_instance("pack-child-drain", &|_| {});
+    let h = c.instances[j].open(&c.id).await?;
+    let second_path = h
+        .local()
+        .pack_path(&gix_hash::ObjectId::from_hex(second.as_bytes())?);
+    ensure!(!second_path.exists());
+    c.instances[j].link.set(
+        FaultPlan {
+            deny_keys: vec![walgit_proto::keys::pack_key(first)],
+            delay: Some((Duration::from_millis(500), Duration::from_millis(500))),
+            ..Default::default()
+        }
+        .with_only(&[second.as_str()]),
+    );
+    let result = tokio::time::timeout(Duration::from_secs(10), h.sync()).await?;
+    ensure!(result.is_err(), "denied pack unexpectedly succeeded");
+    let installed_at_completion = second_path.exists();
+    // The sibling is deliberately healthy but delayed; it must have been
+    // joined before reporting the error and releasing the ownership lock.
+    ensure!(
+        installed_at_completion,
+        "materialization returned before its successful pack child completed"
+    );
+    c.instances[j].link.heal();
+    tokio::time::timeout(Duration::from_secs(20), h.sync()).await??;
+    ensure!(h.packs_ready());
+    ensure!(
+        c.instances[j]
+            .registry
+            .tasks()
+            .running(&c.id.to_string())
+            .is_empty()
+    );
+    check_truth(&c, std::slice::from_ref(&p)).await?;
+    Ok(())
+}
