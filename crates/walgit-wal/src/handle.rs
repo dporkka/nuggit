@@ -54,6 +54,9 @@ pub struct RepoHandle {
     /// stuck behind a multi-GB materialization (only removals take the write
     /// lock, briefly).
     pub(crate) pack_mutex: Arc<TokioMutex<()>>,
+    // Distinguish a real serving materialization (which must be joined until
+    // refresh and task completion) from ancillary history-pack maintenance.
+    materialize_inflight: std::sync::atomic::AtomicBool,
 
     // Current manifest (last known). Short critical sections, no await.
     pub(crate) manifest: PLRwLock<Arc<Manifest>>,
@@ -158,6 +161,7 @@ impl RepoHandle {
             rw: TokioRwLock::new(()),
             sync_mutex: TokioMutex::new(()),
             pack_mutex: Arc::new(TokioMutex::new(())),
+            materialize_inflight: std::sync::atomic::AtomicBool::new(false),
             manifest: PLRwLock::new(manifest),
             manifest_version: PLMutex::new(version),
             cas_witness: PLMutex::new(cas_witness),
@@ -637,10 +641,14 @@ impl RepoHandle {
         level: SyncLevel,
         _span: &tracing::Span,
     ) -> Result<(), WalError> {
-        // Acquire the lock even when the recorded pack revision looks ready:
-        // the worker may still be refreshing its local repository or finishing
-        // the task record. Transfer an owned guard to the bulk worker, not the
-        // request that happens to await it.
+        // Preserve the ready serving fast path while background history-pack
+        // maintenance holds the lock. But a real materialization can publish
+        // its pack revision before refresh and task completion: join that
+        // worker even if the revision already looks ready.
+        if self.level_satisfied(level) && !self.materialize_inflight.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        // Transfer an owned guard to the bulk worker, not its requesting task.
         let pack_guard = crate::lockwait::timed(
             "pack_mutex",
             &self.id,
@@ -673,6 +681,14 @@ impl RepoHandle {
         manifest: &Manifest,
         level: SyncLevel,
     ) -> Result<(), WalError> {
+        struct ClearInflight<'a>(&'a std::sync::atomic::AtomicBool);
+        impl Drop for ClearInflight<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+        self.materialize_inflight.store(true, Ordering::Release);
+        let _inflight = ClearInflight(&self.materialize_inflight);
         let task = match self.begin_task("materialize", HashMap::new()) {
             Begin::Started(t) => {
                 *self.active_reporter.lock() = Some(t.reporter());
@@ -1389,5 +1405,54 @@ impl RepoHandle {
         tokio::spawn(crate::publish::publisher_task(arc, rx));
         *guard = Some(tx.clone());
         tx
+    }
+}
+
+#[cfg(test)]
+mod materialize_lock_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn ready_serve_does_not_wait_for_background_pack_lock() {
+        let cache = tempfile::tempdir().unwrap();
+        let mut cfg = walgit_config::Config::default();
+        cfg.cache.dir = cache.path().to_path_buf();
+        let registry =
+            crate::Registry::new(walgit_store::memory::MemoryStore::shared(), Arc::new(cfg));
+        let id = RepoId::new("test", "warm").unwrap();
+        let handle = registry
+            .create(&id, walgit_git::ObjectFormat::Sha1)
+            .await
+            .unwrap();
+        assert!(handle.level_satisfied(SyncLevel::Serve));
+        // Model an ancillary history-pack installer holding the pack lock
+        // while the existing serving pack set remains complete.
+        let _background = handle.pack_mutex.lock().await;
+        tokio::time::timeout(
+            std::time::Duration::from_millis(200),
+            handle.sync_packs_phase(SyncLevel::Serve, &tracing::Span::none()),
+        )
+        .await
+        .expect("ready serving path waited behind background maintenance")
+        .unwrap();
+        // A real materializer may have recorded the pack revision but still
+        // be refreshing the local repository. In that case readiness alone
+        // must not allow a caller to escape the completion barrier.
+        handle.materialize_inflight.store(true, Ordering::Release);
+        let joined = tokio::time::timeout(
+            std::time::Duration::from_millis(50),
+            handle.sync_packs_phase(SyncLevel::Serve, &tracing::Span::none()),
+        )
+        .await;
+        assert!(
+            joined.is_err(),
+            "ready path escaped an active materialization"
+        );
+        handle.materialize_inflight.store(false, Ordering::Release);
+        drop(_background);
+        handle
+            .sync_packs_phase(SyncLevel::Serve, &tracing::Span::none())
+            .await
+            .unwrap();
     }
 }
