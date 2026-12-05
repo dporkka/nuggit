@@ -77,6 +77,26 @@ fn streaming_http(read_idle: Duration) -> anyhow::Result<reqwest::Client> {
         .build()?)
 }
 
+// Testable SDK configuration, separate from streaming HTTP reads.
+fn sdk_deadlines(operation: Duration) -> aws_smithy_types::timeout::TimeoutConfig {
+    aws_smithy_types::timeout::TimeoutConfig::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .operation_timeout(operation)
+        .build()
+}
+
+// Bound each network operation, including SDK retries. Large single-shot
+// uploads, multipart parts/copies and finalization receive a size allowance
+// (1 MiB/s plus 30s, with a 60s floor). This is a per-operation bound, not
+// a whole multipart-upload or listing deadline.
+fn transfer_deadline(bytes: u64) -> Duration {
+    Duration::from_secs(60.max(30 + bytes.div_ceil(1024 * 1024)))
+}
+
+fn transfer_config(bytes: u64) -> aws_sdk_s3::config::Builder {
+    aws_sdk_s3::Config::builder().timeout_config(sdk_deadlines(transfer_deadline(bytes)))
+}
+
 impl S3Store {
     /// Build a store from `walgit-config::StoreConfig`.
     ///
@@ -98,6 +118,7 @@ impl S3Store {
             .region(region)
             .credentials_provider(creds)
             .force_path_style(cfg.s3.force_path_style)
+            .timeout_config(sdk_deadlines(Duration::from_secs(60)))
             .behavior_version_latest();
 
         if !cfg.s3.endpoint.is_empty() {
@@ -343,7 +364,11 @@ impl ObjectStore for S3Store {
             builder = builder.content_type(ct);
         }
 
-        let result = builder.send().await;
+        let result = builder
+            .customize()
+            .config_override(transfer_config(len))
+            .send()
+            .await;
         match result {
             Ok(resp) => {
                 let etag = resp.e_tag().map(|s| s.trim_matches('"').to_owned());
@@ -630,6 +655,8 @@ impl ObjectStore for S3Store {
                             crate::util::encode_path(&sources[i])
                         ))
                         .copy_source_range(format!("bytes={from}-{}", from + len - 1))
+                        .customize()
+                        .config_override(transfer_config(len))
                         .send()
                         .await
                         .map_err(|e| {
@@ -685,6 +712,8 @@ impl ObjectStore for S3Store {
                         .part_number(part_number)
                         .body(S3ByteStream::from(Bytes::from(buf)))
                         .content_length(len as i64)
+                        .customize()
+                        .config_override(transfer_config(len))
                         .send()
                         .await
                         .map_err(|e| StoreError::Other(anyhow::anyhow!("s3 upload part: {e}")))?;
@@ -715,6 +744,8 @@ impl ObjectStore for S3Store {
             .key(dest)
             .upload_id(&upload_id)
             .multipart_upload(completed)
+            .customize()
+            .config_override(transfer_config(total))
             .send()
             .await
         {
@@ -835,6 +866,8 @@ impl S3Store {
                 .part_number(part_number)
                 .body(S3ByteStream::from(Bytes::from(buf)))
                 .content_length(actual as i64)
+                .customize()
+                .config_override(transfer_config(actual))
                 .send()
                 .await
             {
@@ -868,6 +901,8 @@ impl S3Store {
             .key(key)
             .upload_id(&upload_id)
             .multipart_upload(completed)
+            .customize()
+            .config_override(transfer_config(len))
             .send()
             .await
         {
@@ -943,6 +978,54 @@ mod streaming_deadline_tests {
             let _ = wait.await;
         });
         (url, release)
+    }
+
+    #[test]
+    fn sdk_transfer_deadline_scales_without_unbounding_metadata() {
+        assert_eq!(transfer_deadline(0), Duration::from_secs(60));
+        assert_eq!(transfer_deadline(32 * 1024 * 1024), Duration::from_secs(62));
+        assert_eq!(
+            transfer_deadline(1024 * 1024 * 1024),
+            Duration::from_secs(1054)
+        );
+        assert_eq!(
+            sdk_deadlines(Duration::from_secs(60)).operation_timeout(),
+            Some(Duration::from_secs(60))
+        );
+    }
+
+    #[tokio::test]
+    async fn sdk_control_plane_stalled_head_has_deadline() {
+        let (url, _release) = stalled_peer(false).await;
+        let endpoint = url.strip_suffix("/pack").unwrap();
+        let client = S3Client::from_conf(
+            aws_sdk_s3::Config::builder()
+                .region(aws_sdk_s3::config::Region::new("us-east-1"))
+                .credentials_provider(Credentials::new(
+                    "fixture",
+                    "fixture-local",
+                    None,
+                    None,
+                    "fixture",
+                ))
+                .endpoint_url(endpoint)
+                .force_path_style(true)
+                .behavior_version_latest()
+                .retry_config(aws_smithy_types::retry::RetryConfig::standard().with_max_attempts(1))
+                .timeout_config(sdk_deadlines(Duration::from_millis(150)))
+                .build(),
+        );
+        let result = tokio::time::timeout(
+            Duration::from_secs(3),
+            client.head_object().bucket("fixture").key("pack").send(),
+        )
+        .await
+        .expect("SDK head operation did not enforce its deadline")
+        .expect_err("stalled SDK head unexpectedly succeeded");
+        assert!(
+            matches!(result, aws_sdk_s3::error::SdkError::TimeoutError(_)),
+            "{result:?}"
+        );
     }
 
     #[tokio::test]
