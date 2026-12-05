@@ -23,23 +23,41 @@ pub(crate) fn next_window(from: u64, head: u64) -> Option<(u64, u64)> {
     (from < head).then(|| (from + 1, from.saturating_add(WINDOW_ENTRIES).min(head)))
 }
 
+/// The manifest's committed segment ranges, not the numeric sequence space,
+/// define coverage. A publisher may burn a sequence after an orphaned log PUT.
+/// Ranges within a segment are dense; gaps between segments are legitimate.
 pub(crate) fn validate_coverage(
     first: u64,
     last: u64,
+    ranges: impl IntoIterator<Item = (u64, u64)>,
     seqs: impl IntoIterator<Item = u64>,
 ) -> Result<(), &'static str> {
-    if first == 0 || first > last {
+    if first == 0 || first > last || last - first >= WINDOW_ENTRIES {
         return Err("invalid WAL window");
     }
     let mut previous = first - 1;
-    for seq in seqs {
-        if previous.checked_add(1) != Some(seq) || seq > last {
-            return Err("incomplete or unordered WAL coverage");
+    let mut actual = seqs.into_iter();
+    for (start, end) in ranges {
+        if start == 0 || start > end {
+            return Err("invalid WAL segment range");
         }
-        previous = seq;
+        if end < first || start > last {
+            continue;
+        }
+        let start = start.max(first);
+        let end = end.min(last);
+        if start <= previous {
+            return Err("overlapping or unordered WAL segment ranges");
+        }
+        for expected in start..=end {
+            if actual.next() != Some(expected) {
+                return Err("incomplete or unordered committed WAL coverage");
+            }
+        }
+        previous = end;
     }
-    if previous != last {
-        return Err("incomplete WAL coverage");
+    if actual.next().is_some() {
+        return Err("unexpected WAL entry outside committed segment ranges");
     }
     Ok(())
 }
@@ -77,8 +95,14 @@ mod tests {
     }
 
     #[test]
-    fn exact_coverage_requires_every_wal_sequence() {
-        assert!(validate_coverage(4, 6, [4, 5, 6]).is_ok());
+    fn committed_sparse_wal_can_contain_burned_slots() {
+        // An orphan at sequence 5 is burned by the publisher; it was never committed.
+        assert!(validate_coverage(4, 6, [(4, 4), (6, 6)], [4, 6]).is_ok());
+    }
+
+    #[test]
+    fn exact_coverage_requires_every_committed_sequence() {
+        assert!(validate_coverage(4, 6, [(4, 6)], [4, 5, 6]).is_ok());
         for seqs in [
             vec![],
             vec![4, 6],
@@ -87,8 +111,21 @@ mod tests {
             vec![4, 5, 6, 7],
             vec![6, 5, 4],
         ] {
-            assert!(validate_coverage(4, 6, seqs).is_err());
+            assert!(validate_coverage(4, 6, [(4, 6)], seqs).is_err());
         }
-        assert!(validate_coverage(u64::MAX, u64::MAX, [u64::MAX]).is_ok());
+        assert!(validate_coverage(u64::MAX, u64::MAX, [(u64::MAX, u64::MAX)], [u64::MAX]).is_ok());
+    }
+
+    #[test]
+    fn sparse_coverage_rejects_missing_duplicate_and_uncommitted_entries() {
+        let ranges = [(4, 4), (6, 6)];
+        for seqs in [vec![4], vec![6], vec![4, 4, 6], vec![4, 5, 6], vec![6, 4]] {
+            assert!(validate_coverage(4, 6, ranges, seqs).is_err());
+        }
+        assert!(validate_coverage(4, 6, [(4, 5), (5, 6)], [4, 5, 6]).is_err());
+        assert!(validate_coverage(4, 6, [(6, 6), (4, 4)], [6, 4]).is_err());
+        assert!(validate_coverage(5, 5, ranges, []).is_ok());
+        assert!(validate_coverage(5, 6, [(4, 7)], [5, 6]).is_ok());
+        assert!(validate_coverage(1, 129, [(1, 129)], []).is_err());
     }
 }

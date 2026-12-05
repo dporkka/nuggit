@@ -139,13 +139,32 @@ impl Bridge {
             gap: None,
         };
 
+        if from < head
+            && !manifest
+                .log_segments
+                .iter()
+                .any(|s| s.first_seq <= head && s.last_seq == head)
+        {
+            anyhow::bail!("WAL manifest does not cover its committed head");
+        }
         let mut next = from;
         while let Some((first, last)) = bridge_window::next_window(next, head) {
             let entries = handle
                 .read_log_bounded(first, last, bridge_window::WINDOW_BYTES)
                 .await?;
-            bridge_window::validate_coverage(first, last, entries.iter().map(|entry| entry.seq))
-                .map_err(|e| anyhow::anyhow!(e))?;
+            // Compare against the initial committed manifest, so a later
+            // checkpoint cannot silently remove entries from this catch-up.
+            // Burned sequence numbers between committed segments are legal.
+            bridge_window::validate_coverage(
+                first,
+                last,
+                manifest
+                    .log_segments
+                    .iter()
+                    .map(|s| (s.first_seq, s.last_seq)),
+                entries.iter().map(|entry| entry.seq),
+            )
+            .map_err(|e| anyhow::anyhow!(e))?;
             let mut batch = Vec::new();
             events::refs_from_entries(id, &entries, &mut batch);
             // Failure or incomplete retained coverage leaves the durable
