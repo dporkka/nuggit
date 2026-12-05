@@ -305,6 +305,7 @@ async fn explicit_admin_can_install_policy_and_clear_restores_default() -> TestR
 struct ManifestGate {
     inner: walgit_store::DynStore,
     armed: std::sync::atomic::AtomicBool,
+    lose_after_commit: std::sync::atomic::AtomicBool,
     entered: tokio::sync::Notify,
     resume: tokio::sync::Notify,
 }
@@ -333,6 +334,17 @@ impl walgit_store::ObjectStore for ManifestGate {
         if key.ends_with("/manifest.pb")
             && self.armed.swap(false, std::sync::atomic::Ordering::SeqCst)
         {
+            if self
+                .lose_after_commit
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                let _ = self.inner.put(key, body, opts).await?;
+                self.entered.notify_one();
+                self.resume.notified().await;
+                return Err(walgit_store::StoreError::Retryable(anyhow::anyhow!(
+                    "fixture lost acknowledgement after committed conditional PUT"
+                )));
+            }
             self.entered.notify_one();
             self.resume.notified().await;
         }
@@ -368,6 +380,7 @@ async fn policy_revocation_wins_before_stale_ref_cas() -> TestResult {
     let gate = Arc::new(ManifestGate {
         inner: store.clone(),
         armed: AtomicBool::new(false),
+        lose_after_commit: AtomicBool::new(false),
         entered: tokio::sync::Notify::new(),
         resume: tokio::sync::Notify::new(),
     });
@@ -425,6 +438,7 @@ fn gate_link(inner: walgit_store::DynStore) -> std::sync::Arc<ManifestGate> {
     std::sync::Arc::new(ManifestGate {
         inner,
         armed: std::sync::atomic::AtomicBool::new(false),
+        lose_after_commit: std::sync::atomic::AtomicBool::new(false),
         entered: tokio::sync::Notify::new(),
         resume: tokio::sync::Notify::new(),
     })
@@ -852,4 +866,90 @@ async fn coherent_manifest_pair_avoids_redundant_get() -> TestResult {
     assert_eq!(policy.revision, rev);
     assert_eq!(policy.json.as_deref(), Some(PROTECT_MAIN));
     Ok(())
+}
+
+async fn lost_ack_with_concurrent_publish(store: walgit_store::DynStore) -> TestResult {
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+    use walgit_store::{ObjectStoreExt, memory::MemoryStore};
+    let gate = gate_link(store.clone());
+    let writer = Server::start_with_link(MemoryStore::shared(), gate.clone(), isolated_cfg).await?;
+    let other = Server::start_with_link(MemoryStore::shared(), store.clone(), isolated_cfg).await?;
+    writer.put_repo("t", "lost-ack").await?;
+    let src = TestRepo::synthetic(1, 1)?;
+    git_in(&src, &["branch", "-M", "main"])?;
+    let url = writer.repo_url("t", "lost-ack");
+    git_in(&src, &["push", &url, "main"])?;
+    let id = walgit_git::RepoId::new("t", "lost-ack")?;
+    let handle = writer.state.registry.open(&id).await?;
+    git_in(&src, &["commit", "--allow-empty", "-m", "lost-ack"])?;
+    let tip = git_in(&src, &["rev-parse", "HEAD"])?.trim().to_owned();
+    gate.lose_after_commit.store(true, Ordering::SeqCst);
+    gate.armed.store(true, Ordering::SeqCst);
+    let dir = src.dir.clone();
+    let push = tokio::task::spawn_blocking(move || {
+        Command::new("git")
+            .current_dir(dir)
+            .args(["push", &url, "main"])
+            .output()
+    });
+    tokio::time::timeout(Duration::from_secs(20), gate.entered.notified()).await?;
+    // Second server observes committed first push and advances WAL before
+    // the first publisher receives its ambiguous response.
+    let second = other.repo_url("t", "lost-ack");
+    let advance = git_in(&src, &["push", &second, "main:refs/heads/other"]);
+    gate.resume.notify_one();
+    advance?;
+    let outcome = tokio::time::timeout(Duration::from_secs(30), push).await???;
+    assert!(
+        outcome.status.success(),
+        "committed push not acknowledged: {}",
+        String::from_utf8_lossy(&outcome.stderr)
+    );
+    let (meta, raw) = store
+        .get_bytes("repos/t/lost-ack/manifest.pb")
+        .await?
+        .context("manifest")?;
+    let truth = walgit_proto::manifest::decode(&raw)?;
+    assert_eq!(
+        handle.applied_seq(),
+        truth.head_seq,
+        "advertised manifest not fully replayed"
+    );
+    assert_eq!(handle.manifest().as_ref(), &truth);
+    assert_eq!(handle.manifest_version(), Some(meta.version));
+    let refs = writer.ls_remote("t", "lost-ack").await?;
+    assert!(refs.contains(&format!("{tip}\trefs/heads/main")));
+    assert!(refs.contains(&format!("{tip}\trefs/heads/other")));
+    let cold = Server::start_with_link(MemoryStore::shared(), store, isolated_cfg).await?;
+    let clone = tempfile::tempdir()?;
+    git_in(
+        clone.path(),
+        &[
+            "clone",
+            "--branch",
+            "main",
+            &cold.repo_url("t", "lost-ack"),
+            ".",
+        ],
+    )?;
+    git_in(clone.path(), &["fsck", "--full"])?;
+    eprintln!(
+        "LOST_ACK_COHERENT head={} refs_replayed=true cold_fsck=true",
+        truth.head_seq
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn ambiguous_cas_recovers_concurrent_manifest_and_refs() -> TestResult {
+    lost_ack_with_concurrent_publish(walgit_store::memory::MemoryStore::shared()).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+#[ignore = "requires disposable loopback S3 fixture"]
+async fn actual_s3_ambiguous_cas_recovers_concurrent_manifest_and_refs() -> TestResult {
+    let store = local_s3_link(&format!("lost-ack-{}/", uuid::Uuid::new_v4().simple())).await?;
+    assert_eq!(store.backend(), "s3");
+    lost_ack_with_concurrent_publish(store).await
 }
