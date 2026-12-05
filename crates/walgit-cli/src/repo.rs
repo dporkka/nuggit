@@ -91,7 +91,7 @@ pub async fn run(action: RepoAction, cfg: &Arc<Config>) -> Result<()> {
                 );
             }
         }
-        RepoAction::Policy { action } => policy(action, &store, cfg.server.auth.mode).await?,
+        RepoAction::Policy { action } => policy(action, &registry, cfg.server.auth.mode).await?,
         RepoAction::Settings { .. } => unreachable!(),
     }
     Ok(())
@@ -99,26 +99,29 @@ pub async fn run(action: RepoAction, cfg: &Arc<Config>) -> Result<()> {
 
 async fn policy(
     action: PolicyAction,
-    store: &walgit_store::DynStore,
+    registry: &Arc<Registry>,
     mode: walgit_config::AuthMode,
 ) -> Result<()> {
     use walgit_server::policy::{self, RepoPolicy};
     match action {
         PolicyAction::Get { repo } => {
             let id = repo_id(&repo)?;
-            let policy = policy::load_effective(store, &id, mode).await?;
+            let handle = registry.open(&id).await?;
+            let (policy, _) = policy::load_effective(&handle, mode).await?;
             println!("{}", serde_json::to_string_pretty(&policy)?);
         }
         PolicyAction::Set { repo, file } => {
             let id = repo_id(&repo)?;
             let bytes = std::fs::read(&file)?;
             let doc: RepoPolicy = serde_json::from_slice(&bytes)?;
-            policy::save(&store, &id, &doc).await?;
+            let handle = registry.open(&id).await?;
+            policy::save(&handle, &doc).await?;
             info!(repo = %id, "policy saved");
         }
         PolicyAction::Clear { repo } => {
             let id = repo_id(&repo)?;
-            policy::clear(&store, &id).await?;
+            let handle = registry.open(&id).await?;
+            policy::clear(&handle).await?;
             info!(repo = %id, "policy cleared");
         }
     }

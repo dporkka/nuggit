@@ -140,7 +140,7 @@ machines whose "disk" is 20 GiB of tmpfs, next to a long tail of small repositor
 | `bundles/list.pb`, `bundles/<strategy>/…` | bundle-uri artefacts + CAS'd list. |
 | `leases/<name>.pb` | CAS lease with TTL heartbeat: `compact`, `bundle:<strategy>`. The only cross-instance mutex. |
 | `cache/api/v1/<sha1>.json` | Shared render cache of immutable web API answers. |
-| `policy.json` | Per-repo push policy (rule language, not on the WAL). `docs/POLICY.md`. Missing = allow-all. |
+| `policy.json` | Legacy per-repo policy object; requires explicit migration to revisioned manifest policy (D44). |
 | `fsck.pb` | Last connectivity audit (`FsckReport`), written by the maintainer's `fsck` unit, consumed by `repair` (`docs/INTEGRITY.md`). |
 | `events/cursor.json` | Durable acknowledged WAL sequence of the events bridge; advanced only after the webhook acknowledged (D32). |
 | `lfs/objects/<aa>/<bb>/<oid>` | LFS objects (sha256-addressed, immutable). Missing ones can be read through from `upstream.lfs` and persisted (`docs/LFS.md`). |
@@ -297,7 +297,7 @@ decision in §4 — or the PR is; never "fix later".
 - **D15** Repo-scoped API lives at `/{o}/{r}/api/…` (refs, resolve, tree, blob, commits, commit, overview, ops,
   tasks, policy, settings) so the repository prefix determines placement. The browser lane is
   `/{o}/{r}/api-browser/…`; `/api/v1` is non-repository discovery, identity and owner listing. No aliases.
-- **D16** Push authorization is a per-repo **rule language** at `repos/<o>/<r>/policy.json` (`docs/POLICY.md`).
+- **D16** Push authorization is a per-repo **rule language** (storage superseded by D44) (`docs/POLICY.md`).
   Envelope `version` + `groups` + `rules`; `protect` = AND. Empty/missing = anyone with write may move any ref.
 - **D17** `bundles.require` refuses only **unbounded** zero-have fetches (no `deepen*`, no `filter`): that is a
   full clone and belongs to bundle-uri. Bounded zero-have fetches (CI's `--depth`/`--filter`) go to upload-pack.
@@ -409,6 +409,15 @@ decision in §4 — or the PR is; never "fix later".
   object bytes. Coverage follows committed manifest segment ranges, not burned orphan
   sequence slots. This is not a strict RSS cap. No automatic cursor reset or historical backfill
   from a snapshot is authorized. See `docs/EVENTS.md`.
+
+- **D44 (2026-12-05)** **Policy changes and ref publication share the manifest CAS.**
+  HTTP receive-pack binds its authorization decision to the exact inline policy state;
+  a revision change rejects the decision, including on retry. Policy-only updates
+  do not consume WAL sequences. All existing-repo manifest CAS paths confirm the
+  exact cached base/version pair against the authoritative object. Legacy external
+  policy objects require explicit migration; mixed old/new writers are prohibited.
+  The extra authoritative read is an intentional correctness cost pending a proven
+  coherent manifest/version cache optimization. See `docs/POLICY.md`.
 
 Decision identifiers are stable; gaps in the numbering are intentional.
 

@@ -1,12 +1,12 @@
 # Push policy
 
-Context: **normative spec** of the per-repo push policy language (`repos/<o>/<r>/policy.json`, D16), for anyone
+Context: **normative spec** of the per-repo push policy language (D16, superseded storage by D44), for anyone
 implementing, reviewing or writing a policy. Technical detail for one sub-module (`crates/walgit-server/src/policy.rs`);
 the operating decision is `AGENTS.md §3 D16`. Read when touching receive-pack authorization or the policy API.
 
 Normative. Implementation: `crates/walgit-server/src/policy.rs`.
-On-store object: `repos/<owner>/<repo>/policy.json` (not on the WAL, not in
-`walgit.toml`). `GET`/`PUT`/`DELETE /{owner}/{repo}/policy` and
+Authoritative state: inline revisioned policy in `manifest.pb`. Legacy
+`repos/<owner>/<repo>/policy.json` is checked for migration only. `GET`/`PUT`/`DELETE /{owner}/{repo}/policy` and
 `walgit repo policy get|set|clear`.
 
 This file is a **small rule language whose combination law is fixed**, then
@@ -41,9 +41,24 @@ The direct object-store CLI is an operator surface and requires separately contr
 storage credentials. Existing deployments must configure administrator principals on
 every serving instance before using these HTTP operations. This is not repository RBAC.
 
-Policy reads and manifest publication are still separate object-store operations.
-Concurrent policy revocation is not yet linearized with the manifest CAS; do not
-represent these controls as a complete multi-writer policy fence.
+Policy publication and receive-pack share the manifest CAS. Each authenticated
+push carries the exact policy state it evaluated; every publish attempt, including
+a retry after contention, rejects a decision whose revision or document differs.
+A clear publishes a new revision with no JSON (restores defaults); rewriting
+identical JSON also increments the revision. Policy-only commits advance the
+manifest revision, not the ref-event sequence. The document is capped at 64 KiB.
+All existing-repo manifest mutators confirm that the CAS version corresponds to
+the exact base manifest, rather than pairing an old manifest with a new version.
+
+**Exclusive writer upgrade required.** Old binaries do not preserve the new
+protobuf field and must not coexist with new writers or maintainers. Stop old
+writers, retain an independently verified backup, deploy all participants as
+one migration, and explicitly install the legacy policy through the operator
+CLI/API. A legacy `policy.json` without a migrated manifest policy fails closed;
+it is never silently interpreted as the permissive default. Direct object-store
+credentials and import operations are privileged operator surfaces; this fence
+does not constrain a principal with unrestricted bucket access.
+No deployment or legacy policy migration is authorized by the test fixtures.
 
 ## Envelope
 

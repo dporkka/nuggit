@@ -65,9 +65,27 @@ impl Server {
     }
 
     async fn start_with_cfg(
+        store: Arc<MemoryStore>,
+        cache: tempfile::TempDir,
+        tweak: impl FnOnce(&mut Config),
+    ) -> Result<Self> {
+        Self::start_with_link_impl(store, cache, tweak, None).await
+    }
+
+    /// Separate transport link to the same truth store for deterministic fault tests.
+    pub async fn start_with_link(
+        store: Arc<MemoryStore>,
+        link: DynStore,
+        tweak: impl FnOnce(&mut Config),
+    ) -> Result<Self> {
+        Self::start_with_link_impl(store, tempfile::tempdir()?, tweak, Some(link)).await
+    }
+
+    async fn start_with_link_impl(
         mut store: Arc<MemoryStore>,
         cache: tempfile::TempDir,
         tweak: impl FnOnce(&mut Config),
+        link: Option<DynStore>,
     ) -> Result<Self> {
         let mut cfg = Config::default();
         cfg.store.backend = StoreBackend::Memory;
@@ -111,7 +129,10 @@ impl Server {
         cfg.server.public_url = Some(base_url.clone());
         cfg.validate().context("config validate")?;
 
-        let dyn_store: DynStore = store.clone();
+        let dyn_store: DynStore = match link {
+            Some(link) => link,
+            None => store.clone(),
+        };
         let state = AppState::new(Arc::new(cfg), dyn_store).await?;
 
         let registry = state.registry.clone();

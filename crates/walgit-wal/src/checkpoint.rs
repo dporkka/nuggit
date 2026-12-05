@@ -6,7 +6,7 @@ use prost::Message;
 use walgit_proto::keys;
 use walgit_proto::time;
 use walgit_proto::v1::{Checkpoint, CheckpointRef, Manifest, RefSnapshot};
-use walgit_store::{ObjectStore, PutBody, PutMode, PutOptions, StoreError};
+use walgit_store::{ObjectStore, PutBody, PutOptions, StoreError};
 
 use crate::error::WalError;
 use crate::handle::RepoHandle;
@@ -238,18 +238,7 @@ async fn write_checkpoint_inner(handle: &RepoHandle) -> Result<CheckpointRef, Wa
         updated.revision += 1;
 
         let buf = updated.encode_to_vec();
-        let mode = match &known_version {
-            Some(v) => PutMode::Update(v.clone()),
-            None => PutMode::Create,
-        };
-
-        match handle
-            .store
-            .put(
-                keys::MANIFEST,
-                PutBody::Bytes(bytes::Bytes::from(buf)),
-                mode.into(),
-            )
+        match crate::publish::cas_manifest(handle, &current_manifest, known_version.as_ref(), buf)
             .await
         {
             Ok(meta) => {

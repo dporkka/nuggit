@@ -89,6 +89,15 @@ events. If history is irrecoverable, reconcile against an authoritative snapshot
 record the historical gap and the approved baseline before changing the cursor. No automatic
 cursor reset or snapshot-to-history reconstruction is provided.
 
+The opt-in `real_wal_postgres_replay` acceptance fixture restores an exact
+pre-checkpoint archive in a separate local S3 namespace, delivers the original
+signed events using the original logical repository identity, and proves
+durable deduplication across a lost acknowledgement and a cold bridge.
+The live cursor remains frozen until explicit **fixture-only** reconciliation.
+This is not a production cursor-reset API. An operator recovery run requires
+quiescence, verified archival coverage, sink acknowledgement, matching current
+refs, a recorded approved baseline and a conditional cursor update.
+
 ## The bridge
 
 ```
