@@ -137,3 +137,163 @@ async fn protected_main_rejects_force_and_delete() -> TestResult {
     git_in(&src, &["push", "--force", "origin", "other:main"])?;
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn authenticated_writer_cannot_remove_default_protections_or_delete_repo() -> TestResult {
+    let server = Server::start_with_tweak(|c| {
+        c.server.auth.mode = walgit_config::AuthMode::Token;
+        c.server.auth.anonymous_read = false;
+        c.server.auth.tokens = vec![walgit_config::StaticToken {
+            principal: "writer".into(),
+            token: "fixture-writer".into(),
+            token_env: None,
+            write: true,
+        }];
+    })
+    .await?;
+    let client = reqwest::Client::new();
+    let url = format!("{}/t/secure", server.base_url);
+    assert_eq!(
+        client
+            .put(&url)
+            .bearer_auth("fixture-writer")
+            .send()
+            .await?
+            .status(),
+        201
+    );
+    let src = TestRepo::synthetic(1, 1)?;
+    git_in(&src, &["branch", "-M", "main"])?;
+    git_in(
+        &src,
+        &["remote", "add", "origin", &server.repo_url("t", "secure")],
+    )?;
+    let header = "http.extraHeader=Authorization: Bearer fixture-writer";
+    git_in(&src, &["-c", header, "push", "-u", "origin", "main"])?;
+    let initial = git_in(&src, &["rev-parse", "HEAD"])?;
+    git_in(&src, &["commit", "--allow-empty", "-m", "fast forward"])?;
+    git_in(&src, &["-c", header, "push"])?;
+    let final_tip = git_in(&src, &["rev-parse", "HEAD"])?;
+    assert_ne!(initial, final_tip);
+    for args in [
+        vec!["-c", header, "push", "--force", "origin", "HEAD~1:main"],
+        vec!["-c", header, "push", "origin", ":refs/heads/main"],
+    ] {
+        let result = Command::new("git").current_dir(&*src).args(args).output()?;
+        assert!(
+            !result.status.success(),
+            "destructive ref change was admitted"
+        );
+        assert!(String::from_utf8_lossy(&result.stderr).contains("default-protect-destructive"));
+    }
+    let policy = format!("{url}/policy");
+    assert_eq!(
+        client
+            .put(&policy)
+            .bearer_auth("fixture-writer")
+            .body(r#"{"version":1,"rules":[]}"#)
+            .send()
+            .await?
+            .status(),
+        403
+    );
+    assert_eq!(
+        client
+            .delete(&policy)
+            .bearer_auth("fixture-writer")
+            .send()
+            .await?
+            .status(),
+        403
+    );
+    assert_eq!(
+        client
+            .delete(&url)
+            .bearer_auth("fixture-writer")
+            .send()
+            .await?
+            .status(),
+        403
+    );
+    let current = git_in(
+        &src,
+        &["-c", header, "ls-remote", "origin", "refs/heads/main"],
+    )?;
+    assert!(current.contains(final_tip.trim()));
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn explicit_admin_can_install_policy_and_clear_restores_default() -> TestResult {
+    let server = Server::start_with_tweak(|c| {
+        c.server.auth.mode = walgit_config::AuthMode::Token;
+        c.server.auth.anonymous_read = false;
+        c.server.auth.repo_admins = vec!["admin".into()];
+        c.server.auth.tokens = vec![
+            walgit_config::StaticToken {
+                principal: "admin".into(),
+                token: "fixture-admin".into(),
+                token_env: None,
+                write: true,
+            },
+            walgit_config::StaticToken {
+                principal: "reader".into(),
+                token: "fixture-reader".into(),
+                token_env: None,
+                write: false,
+            },
+        ];
+        c.server.auth.repo_admins.push("reader".into());
+    })
+    .await?;
+    let client = reqwest::Client::new();
+    let url = format!("{}/t/admin", server.base_url);
+    assert_eq!(
+        client
+            .put(&url)
+            .bearer_auth("fixture-admin")
+            .send()
+            .await?
+            .status(),
+        201
+    );
+    let policy = format!("{url}/policy");
+    let get = || client.get(&policy).bearer_auth("fixture-admin");
+    let initial: serde_json::Value = get().send().await?.error_for_status()?.json().await?;
+    assert_eq!(initial["rules"][0]["name"], "default-protect-destructive");
+    let empty = r#"{"version":1,"rules":[]}"#;
+    assert_eq!(
+        client
+            .put(&policy)
+            .bearer_auth("fixture-reader")
+            .body(empty)
+            .send()
+            .await?
+            .status(),
+        403
+    );
+    assert_eq!(
+        client
+            .put(&policy)
+            .bearer_auth("fixture-admin")
+            .body(empty)
+            .send()
+            .await?
+            .status(),
+        204
+    );
+    let explicit: serde_json::Value = get().send().await?.error_for_status()?.json().await?;
+    assert_eq!(explicit["rules"].as_array().unwrap().len(), 0);
+    assert_eq!(
+        client
+            .delete(&policy)
+            .bearer_auth("fixture-admin")
+            .send()
+            .await?
+            .status(),
+        204
+    );
+    let restored: serde_json::Value = get().send().await?.error_for_status()?.json().await?;
+    assert_eq!(restored, initial);
+    Ok(())
+}

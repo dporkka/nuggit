@@ -45,7 +45,7 @@ pub async fn delete(
     route: &RepoRoute,
     headers: &HeaderMap,
 ) -> Result<Response, ApiError> {
-    let _principal = st.auth.require_write(headers).await.map_err(auth_err)?;
+    let _principal = crate::policy::require_repo_admin(st, headers).await?;
     st.registry.delete(&route.id).await.map_err(wal_err)?;
     Ok((StatusCode::NO_CONTENT, "").into_response())
 }

@@ -1226,7 +1226,7 @@ async fn receive_pack_process(
 
     let unpack_result: Result<(), String> = Ok(());
 
-    let policy = crate::policy::load(&st.store, &route_id)
+    let policy = crate::policy::load_effective(&st.store, &route_id, st.cfg.server.auth.mode)
         .await
         .map_err(|e| ApiError::Internal(format!("load policy: {e}")))?;
     let mut forces = std::collections::HashSet::<String>::new();

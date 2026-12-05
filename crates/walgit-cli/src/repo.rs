@@ -91,18 +91,22 @@ pub async fn run(action: RepoAction, cfg: &Arc<Config>) -> Result<()> {
                 );
             }
         }
-        RepoAction::Policy { action } => policy(action, &store).await?,
+        RepoAction::Policy { action } => policy(action, &store, cfg.server.auth.mode).await?,
         RepoAction::Settings { .. } => unreachable!(),
     }
     Ok(())
 }
 
-async fn policy(action: PolicyAction, store: &walgit_store::DynStore) -> Result<()> {
+async fn policy(
+    action: PolicyAction,
+    store: &walgit_store::DynStore,
+    mode: walgit_config::AuthMode,
+) -> Result<()> {
     use walgit_server::policy::{self, RepoPolicy};
     match action {
         PolicyAction::Get { repo } => {
             let id = repo_id(&repo)?;
-            let policy = policy::load(&store, &id).await?;
+            let policy = policy::load_effective(store, &id, mode).await?;
             println!("{}", serde_json::to_string_pretty(&policy)?);
         }
         PolicyAction::Set { repo, file } => {

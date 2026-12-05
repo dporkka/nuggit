@@ -131,7 +131,7 @@ pub async fn http_put(
     query: &str,
     body: axum::body::Body,
 ) -> Result<Response, ApiError> {
-    let principal = st.auth.require_write(headers).await.map_err(auth_err)?;
+    let principal = crate::policy::require_repo_admin(st, headers).await?;
     let h = open(st, route).await?;
     let bytes = crate::collect_body(body).await?;
     if bytes.len() > walgit_config::SETTINGS_MAX_BYTES {
@@ -153,7 +153,7 @@ pub async fn http_delete(
     route: &RepoRoute,
     headers: &HeaderMap,
 ) -> Result<Response, ApiError> {
-    let principal = st.auth.require_write(headers).await.map_err(auth_err)?;
+    let principal = crate::policy::require_repo_admin(st, headers).await?;
     let h = open(st, route).await?;
     publish(&h, "", &principal.name, "clear").await
 }
@@ -463,7 +463,7 @@ pub async fn http_policy_dry_run(
         .clamp(1, 200);
     let bytes = crate::collect_body(body).await?;
     let policy = if bytes.iter().all(|b| b.is_ascii_whitespace()) {
-        crate::policy::load(&st.store, &route.id)
+        crate::policy::load_effective(&st.store, &route.id, st.cfg.server.auth.mode)
             .await
             .map_err(|e| ApiError::Internal(e.to_string()))?
     } else {
