@@ -76,6 +76,15 @@ impl Registry {
         &self.cfg
     }
 
+    /// Read a fresh committed WAL snapshot without opening or synchronizing
+    /// a local Git repository. Event consumers must use this bounded path.
+    pub async fn log_snapshot(
+        &self,
+        id: &RepoId,
+    ) -> Result<crate::log_reader::LogSnapshot, WalError> {
+        crate::log_reader::LogSnapshot::open(self.store.clone(), id).await
+    }
+
     /// Open an existing repo. Err(NotFound) if manifest.pb absent.
     pub async fn open(&self, id: &RepoId) -> Result<Arc<RepoHandle>, WalError> {
         // Every request that touches a repo goes through here: tag the

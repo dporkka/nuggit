@@ -1,7 +1,7 @@
 //! Read log entries from the store (provenance/rewind tooling).
 
-use walgit_proto::v1::LogEntry;
-use walgit_store::{GetOptions, GetResult, ObjectStore};
+use walgit_proto::v1::{LogEntry, Manifest};
+use walgit_store::{DynStore, GetOptions, GetResult, ObjectStore, Prefixed};
 
 use crate::error::WalError;
 use crate::handle::RepoHandle;
@@ -22,7 +22,7 @@ pub(crate) async fn read_log_with_budget(
     handle: &RepoHandle,
     from_seq: u64,
     to_seq: Option<u64>,
-    mut remaining: Option<usize>,
+    remaining: Option<usize>,
 ) -> Result<Vec<LogEntry>, WalError> {
     // Reading the log needs a *fresh manifest*, not a synced local copy: do a
     // lock-free conditional GET and use whichever manifest is newer. Taking
@@ -33,6 +33,56 @@ pub(crate) async fn read_log_with_budget(
         crate::sync::SyncOutcome::Unchanged => handle.manifest.read().clone(),
         crate::sync::SyncOutcome::Changed { manifest, .. } => std::sync::Arc::new(manifest),
     };
+    read_log_from_manifest(&handle.store, &manifest, from_seq, to_seq, remaining).await
+}
+
+/// Immutable committed view for consumers that need only WAL entries.
+/// Opening this snapshot does not create a local Git repo, materialize
+/// checkpoints, replay refs, or refresh the manifest between windows.
+pub struct LogSnapshot {
+    store: Prefixed,
+    manifest: Manifest,
+}
+
+impl LogSnapshot {
+    pub(crate) async fn open(store: DynStore, id: &walgit_git::RepoId) -> Result<Self, WalError> {
+        let store = Prefixed::new(store, id.store_prefix());
+        let (_, manifest) = crate::store_proto::get_manifest(&store)
+            .await?
+            .ok_or(WalError::NotFound)?;
+        if manifest.repo != id.to_string() {
+            return Err(WalError::Corrupt(
+                "manifest repository identity mismatch".into(),
+            ));
+        }
+        Ok(Self { store, manifest })
+    }
+    pub fn manifest(&self) -> &Manifest {
+        &self.manifest
+    }
+    pub fn store(&self) -> &Prefixed {
+        &self.store
+    }
+    /// Read only the requested interval from the snapshot with an explicit
+    /// byte budget. A segment disappearing due to concurrent retention fails
+    /// the read; it must not silently advance a consumer cursor.
+    pub async fn read_bounded(
+        &self,
+        from: u64,
+        to: u64,
+        max_bytes: usize,
+    ) -> Result<Vec<LogEntry>, WalError> {
+        read_log_from_manifest(&self.store, &self.manifest, from, Some(to), Some(max_bytes)).await
+    }
+}
+
+async fn read_log_from_manifest(
+    store: &Prefixed,
+    manifest: &Manifest,
+    from_seq: u64,
+    to_seq: Option<u64>,
+    mut remaining: Option<usize>,
+) -> Result<Vec<LogEntry>, WalError> {
     let head_seq = manifest.head_seq;
     let to = to_seq.unwrap_or(head_seq).min(head_seq);
 
@@ -49,7 +99,7 @@ pub(crate) async fn read_log_with_budget(
 
     let mut entries = Vec::new();
     for seg in &segments {
-        let res = handle.store.get(&seg.key, GetOptions::default()).await?;
+        let res = store.get(&seg.key, GetOptions::default()).await?;
         let bytes = match res {
             GetResult::Object { meta, body } => match remaining.as_mut() {
                 None => walgit_store::util::collect(body, meta.size as usize).await?,

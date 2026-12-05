@@ -2378,7 +2378,6 @@ async fn test_first_state_time_uses_the_checkpoint_when_early_entries_are_untime
 
     // Rewrite the bucket the way 2026-08-19 wrote it: checkpoint ref without
     // first_state_at/as_of, created on 08-02; log entry 2 without created_at.
-    use prost::Message;
     use walgit_store::ObjectStoreExt;
     let mkey = format!("{}{}", id.store_prefix(), walgit_proto::keys::MANIFEST);
     let (_, bytes) = store.get_bytes(&mkey).await.unwrap().unwrap();
