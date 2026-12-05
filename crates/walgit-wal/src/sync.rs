@@ -671,7 +671,7 @@ pub(crate) async fn reconcile_packs_inner(
         std::time::Duration::from_millis(250),
     ));
     let sem = Arc::new(tokio::sync::Semaphore::new(8));
-    let mut tasks = Vec::new();
+    let mut tasks = tokio::task::JoinSet::new();
     for p in missing_packs {
         let sem = sem.clone();
         let store = store.clone();
@@ -682,7 +682,7 @@ pub(crate) async fn reconcile_packs_inner(
         let done_all = done_all.clone();
         let throttle = throttle.clone();
         let link_to = link_target(&p);
-        tasks.push(tokio::spawn(
+        tasks.spawn(
             async move {
                 let _permit = sem.acquire().await.unwrap();
                 // Per-object progress arrives as absolute (done,total); turn it
@@ -706,11 +706,27 @@ pub(crate) async fn reconcile_packs_inner(
                 }
             }
             .instrument(span.clone()),
-        ));
+        );
     }
     let had_downloads = !tasks.is_empty();
-    for t in tasks {
-        t.await.map_err(|e| WalError::Corrupt(e.to_string()))??;
+    // Keep the materialization owner and pack lock alive until every child
+    // has settled. Returning on the first failed join would detach the
+    // other installers, letting a retry race their temp files and renames.
+    // Do not abort a healthy sibling: its blocking disk work may already
+    // have started and must be joined before releasing ownership.
+    let mut first_error = None;
+    while let Some(joined) = tasks.join_next().await {
+        let result = joined
+            .map_err(|e| WalError::Corrupt(e.to_string()))
+            .and_then(|r| r);
+        if let Err(error) = result {
+            if first_error.is_none() {
+                first_error = Some(error);
+            }
+        }
+    }
+    if let Some(error) = first_error {
+        return Err(error);
     }
     if had_downloads {
         reporter.bar("Downloading packs", total_bytes, Some(total_bytes), "bytes");
