@@ -406,7 +406,8 @@ decision in §4 — or the PR is; never "fix later".
 - **D43 (2026-12-04)** **Bridge catch-up fails closed on missing WAL coverage.** Cold cursors
   start at zero. Retention gaps, cursor ahead of head and cursor CAS conflicts fail without
   successful acknowledgement. Read windows contain at most 128 sequences and 32 MiB raw
-  object bytes. This is not a strict RSS cap. No automatic cursor reset or historical backfill
+  object bytes. Coverage follows committed manifest segment ranges, not burned orphan
+  sequence slots. This is not a strict RSS cap. No automatic cursor reset or historical backfill
   from a snapshot is authorized. See `docs/EVENTS.md`.
 
 Decision identifiers are stable; gaps in the numbering are intentional.

@@ -76,8 +76,10 @@ The cursor advances only after every chunk has succeeded. Catch-up reads at most
 WAL sequences per window, with a cumulative 32 MiB raw object-byte budget per window. The reader
 checks both object metadata and streamed bytes; decoded memory and the manifest are not a strict
 32 MiB RSS bound. Large segments that cannot fit fail closed; they require a separately qualified
-streaming reader or operator recovery. Windows can reread overlapping segments. Every required WAL
-sequence (including maintenance entries that emit no ref event) must be present exactly once.
+streaming reader or operator recovery. Windows can reread overlapping segments. Every sequence covered by the initial committed manifest segment ranges
+(including maintenance entries that emit no ref event) must be present exactly once.
+A publisher may burn an uncommitted orphan slot; numeric gaps between committed
+segments are legal, but missing committed entries, overlap or unexpected entries fail closed.
 A later window failure or cursor CAS conflict leaves the catch-up unacknowledged.
 Verify the signature with a constant-time compare before parsing.
 

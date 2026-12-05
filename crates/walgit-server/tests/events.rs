@@ -314,3 +314,39 @@ async fn bridge_ahead_cursor_is_not_rewritten() -> TestResult {
     assert!(captured.lock().unwrap().is_empty());
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn bridge_delivers_committed_entries_across_burned_orphan_slot() -> TestResult {
+    use walgit_store::{ObjectStoreExt, PutMode};
+    let (url, captured) = webhook().await;
+    let server = Server::start_with_tweak(bridge_cfg(&url, Duration::ZERO)).await?;
+    let bridge = server.state.bridge.clone().expect("bridge enabled");
+    server.put_repo("t", "sparse").await?;
+    let id = walgit_git::RepoId::new("t", "sparse")?;
+    let src = TestRepo::synthetic(1, 1)?;
+    git_in(&src, &["branch", "-M", "main"])?;
+    git_in(
+        &src,
+        &["remote", "add", "origin", &server.repo_url("t", "sparse")],
+    )?;
+    git_in(&src, &["push", "-u", "origin", "main"])?;
+    let handle = server.state.registry.open(&id).await?;
+    let head = handle.manifest().head_seq;
+    let orphan = walgit_proto::keys::log_segment_key(head + 1);
+    // Simulate the exact crash boundary: immutable log PUT without manifest CAS.
+    handle
+        .store()
+        .put_bytes(&orphan, b"uncommitted orphan".to_vec(), PutMode::Create)
+        .await?;
+    git_in(&src, &["commit", "--allow-empty", "-m", "next"])?;
+    git_in(&src, &["push"])?;
+    let report = bridge.catch_up(&id).await?;
+    assert_eq!(report.head_seq, head + 2);
+    assert_eq!(report.emitted, 2);
+    let got = wait_for(&captured, 2).await;
+    assert_eq!(got[0]["_walgit"]["seq"], head.to_string());
+    assert_eq!(got[1]["_walgit"]["seq"], (head + 2).to_string());
+    assert_eq!(cursor_seq(&server, "t", "sparse").await, Some(head + 2));
+    assert_eq!(bridge.catch_up(&id).await?.emitted, 0);
+    Ok(())
+}
