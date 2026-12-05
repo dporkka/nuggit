@@ -426,13 +426,53 @@ pub(crate) async fn drop_own_slot(store: &Prefixed, slot: &LogSlot) {
 pub(crate) async fn cas_landed(
     store: &Prefixed,
     slot: &LogSlot,
-) -> Result<Option<Manifest>, WalError> {
-    let fresh = read_manifest_fresh(store).await?;
-    Ok(fresh.filter(|m| {
+) -> Result<Option<(Manifest, walgit_store::Version)>, WalError> {
+    let fresh = crate::store_proto::get_manifest(store).await?;
+    Ok(fresh.and_then(|(meta, m)| {
         m.log_segments
             .iter()
             .any(|s| s.key == slot.key && s.first_seq == slot.first_seq)
+            .then_some((m, meta.version))
     }))
+}
+
+// A recovered manifest may already include another writer's commit. Replay
+// all of it, never just our own transaction, before advertising its version.
+// The WAL commit is durable even when local reconciliation fails; in that
+// case leave the serving version unknown so the next sync repairs the copy.
+async fn recover_landed_manifest(
+    handle: &RepoHandle,
+    manifest: &Manifest,
+    version: &walgit_store::Version,
+) {
+    let _guard = handle.sync_mutex.lock().await;
+    let current = handle.manifest();
+    if current.revision > manifest.revision {
+        // A local sync has already overtaken this snapshot; never roll back.
+        return;
+    }
+    let result = if version.as_str().is_empty() {
+        Err(WalError::Corrupt("empty recovered manifest version".into()))
+    } else if current.revision == manifest.revision && current.as_ref() != manifest {
+        Err(WalError::Corrupt(
+            "same manifest revision has different content".into(),
+        ))
+    } else {
+        crate::sync::apply_delta(handle, manifest, version).await
+    };
+    match result {
+        Ok(()) => {
+            let body = Arc::new(manifest.clone());
+            handle.remember_cas_witness(body.clone(), version);
+            *handle.manifest.write() = body;
+            *handle.manifest_version.lock() = Some(version.clone());
+        }
+        Err(e) => {
+            handle.manifest_version.lock().take();
+            tracing::warn!(repo = %handle.id, error = %e, "committed CAS recovery needs local resync");
+        }
+    }
+    handle.last_freshness.lock().take();
 }
 
 /// Verify a ref transaction against a working ref map. Returns per-ref results.
@@ -794,16 +834,16 @@ async fn process_batch(handle: &RepoHandle, batch: Vec<PublishRequest>) -> Resul
             .await;
         // A non-412 error is ambiguous: the bucket may have applied the CAS and
         // lost the response. Look before deciding.
-        let committed: Option<(Manifest, Option<walgit_store::Version>)> = match cas {
-            Ok(meta) => Some((updated, Some(meta.version))),
+        let committed = match cas {
+            Ok(meta) => Some((updated, meta.version, false)),
             Err(StoreError::PreconditionFailed { .. }) => None,
             Err(e) => match cas_landed(&handle.store, &slot)
                 .instrument(span.clone())
                 .await
             {
-                Ok(Some(fresh)) => {
+                Ok(Some((fresh, version))) => {
                     tracing::warn!(repo = %handle.id, seq = last_seq, "manifest CAS errored but landed: {e}");
-                    Some((fresh, None))
+                    Some((fresh, version, true))
                 }
                 Ok(None) => {
                     // Not committed. Leave the segment: a later writer burns past
@@ -820,23 +860,7 @@ async fn process_batch(handle: &RepoHandle, batch: Vec<PublishRequest>) -> Resul
         };
 
         match committed {
-            Some((committed, version)) => {
-                // Success! Update handle state. A landed-but-errored CAS leaves
-                // us without the new version: drop our cached one so the next
-                // sync refetches unconditionally.
-                let version = match version {
-                    Some(v) => v,
-                    None => match handle.store.head(keys::MANIFEST).await? {
-                        Some(m) => m.version,
-                        None => {
-                            return finish_with_error(
-                                batch,
-                                &valid_indices,
-                                WalError::Corrupt("manifest vanished after commit".into()),
-                            );
-                        }
-                    },
-                };
+            Some((committed, version, recovered)) => {
                 // The local commit — ref txns applied, then the new manifest version advertised — happens
                 // under `sync_mutex`, the lock the refs phase of every sync holds: a sync that already read
                 // the committed manifest would otherwise replay the same entry concurrently (two
@@ -849,8 +873,10 @@ async fn process_batch(handle: &RepoHandle, batch: Vec<PublishRequest>) -> Resul
                 // every waiter is answered `ok`. A failed apply leaves the version unadvertised, so the next
                 // sync sees a change and replays the entry — the copy repairs itself. (Answering an error
                 // here produced a durable push that git reported as failed — "0 winners", commit fetchable.)
-                let mut local_ok = true;
-                {
+                if recovered {
+                    recover_landed_manifest(handle, &committed, &version).await;
+                } else {
+                    let mut local_ok = true;
                     let _sync_guard = crate::lockwait::timed(
                         "sync_mutex",
                         &handle.id,
@@ -903,6 +929,7 @@ async fn process_batch(handle: &RepoHandle, batch: Vec<PublishRequest>) -> Resul
                         // Forget the known version so the next sync performs an unconditional GET and
                         // replays from the last applied seq.
                         handle.manifest_version.lock().take();
+                        handle.last_freshness.lock().take();
                     }
                 }
                 sweep_burned(&handle.store, &slot)
@@ -1177,17 +1204,11 @@ pub(crate) async fn publish_compact_impl(
             Ok(meta) => Some((updated, meta.version)),
             Err(StoreError::PreconditionFailed { .. }) => None,
             Err(e) => match cas_landed(&handle.store, &slot).await {
-                Ok(Some(fresh)) => {
+                Ok(Some((fresh, version))) => {
                     tracing::warn!(repo = %handle.id, seq, "compact manifest CAS errored but landed: {e}");
-                    let v = handle
-                        .store
-                        .head(keys::MANIFEST)
-                        .await?
-                        .map(|m| m.version)
-                        .ok_or_else(|| {
-                            WalError::Corrupt("manifest vanished after commit".into())
-                        })?;
-                    Some((fresh, v))
+                    recover_landed_manifest(handle, &fresh, &version).await;
+                    sweep_burned(&handle.store, &slot).await;
+                    return Ok(seq);
                 }
                 Ok(None) => return Err(WalError::Store(e)),
                 Err(_) => return Err(WalError::Store(e)),
