@@ -2854,3 +2854,65 @@ async fn sim_cache_pressure_keeps_pinned_repos_and_refuses_too_large() {
 
 #[allow(dead_code)]
 fn _unused(_: WalError) {}
+
+/// Aborting the request that initiated materialization must not abandon the
+/// task record or unlock the pack writer while the bulk worker is still live.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn materialize_request_abort_preserves_worker_ownership() -> Result<()> {
+    let mut c = Cluster::new(71231, 1).await?;
+    let mut p = Pusher::new(0);
+    ensure!(
+        p.push_once(&c.instances[0], &c.id, Duration::from_secs(10))
+            .await?
+    );
+    let j = c.add_instance("cancel-owner", &|_| {});
+    c.instances[j].link.set(
+        FaultPlan {
+            delay: Some((Duration::from_millis(250), Duration::from_millis(250))),
+            ..Default::default()
+        }
+        .with_only(&["wal/"]),
+    );
+    let h = c.instances[j].open(&c.id).await?;
+    let tasks = c.instances[j].registry.tasks().clone();
+    let repo = c.id.to_string();
+    let owner = {
+        let h = h.clone();
+        tokio::spawn(async move { h.sync().await.map(drop) })
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if tasks.running(&repo).iter().any(|t| t.kind == "materialize") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await?;
+    owner.abort();
+    ensure!(owner.await.unwrap_err().is_cancelled());
+    let running = tasks.running(&repo);
+    let recent = tasks.recent(&repo);
+    ensure!(
+        running.iter().any(|t| t.kind == "materialize")
+            || recent
+                .iter()
+                .any(|t| t.kind == "materialize" && t.ok == Some(true)),
+        "cancelled request abandoned its still-live materialization worker"
+    );
+    c.instances[j].link.heal();
+    tokio::time::timeout(Duration::from_secs(20), h.sync()).await??;
+    ensure!(h.packs_ready());
+    ensure!(tasks.running(&repo).is_empty());
+    let records: Vec<_> = tasks
+        .recent(&repo)
+        .into_iter()
+        .filter(|t| t.kind == "materialize")
+        .collect();
+    ensure!(
+        records.len() == 1 && records[0].ok == Some(true),
+        "expected one successful worker: {records:?}"
+    );
+    check_truth(&c, std::slice::from_ref(&p)).await?;
+    Ok(())
+}
