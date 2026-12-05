@@ -176,6 +176,12 @@ impl Rng {
     }
 }
 
+type GetGate = (
+    String,
+    tokio::sync::oneshot::Sender<()>,
+    tokio::sync::oneshot::Receiver<()>,
+);
+
 pub struct FaultStore {
     inner: DynStore,
     name: String,
@@ -185,6 +191,7 @@ pub struct FaultStore {
     /// Patterns from `panic_once_keys` already fired.
     fired_panics: Mutex<Vec<String>>,
     trace: Mutex<Option<Vec<String>>>,
+    get_gate: Mutex<Option<GetGate>>,
 }
 
 enum Decision {
@@ -208,8 +215,27 @@ impl FaultStore {
             stats: Stats::default(),
             fired_panics: Mutex::new(Vec::new()),
             trace: Mutex::new(None),
+            get_gate: Mutex::new(None),
         })
     }
+    /// Hold the next GET whose key contains this pattern until the test
+    /// releases it. Dropping the release sender also releases the operation,
+    /// so assertion failure does not permanently freeze a test worker.
+    pub fn gate_next_get(
+        &self,
+        pattern: impl Into<String>,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (entered, wait_entered) = tokio::sync::oneshot::channel();
+        let (release, wait_release) = tokio::sync::oneshot::channel();
+        let mut gate = self.get_gate.lock();
+        assert!(gate.is_none(), "a GET gate is already armed");
+        *gate = Some((pattern.into(), entered, wait_release));
+        (wait_entered, release)
+    }
+
     pub fn name(&self) -> &str {
         &self.name
     }
@@ -403,6 +429,21 @@ impl ObjectStore for FaultStore {
     }
 
     async fn get(&self, key: &str, opts: GetOptions) -> Result<GetResult> {
+        let gate = {
+            let mut gate = self.get_gate.lock();
+            if gate
+                .as_ref()
+                .is_some_and(|(pattern, _, _)| key.contains(pattern.as_str()))
+            {
+                gate.take()
+            } else {
+                None
+            }
+        };
+        if let Some((_, entered, release)) = gate {
+            let _ = entered.send(());
+            let _ = release.await;
+        }
         let conditional = opts.if_none_match.is_some();
         let late = {
             let plan = self.plan();

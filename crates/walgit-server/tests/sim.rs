@@ -2866,41 +2866,27 @@ async fn materialize_request_abort_preserves_worker_ownership() -> Result<()> {
             .await?
     );
     let j = c.add_instance("cancel-owner", &|_| {});
-    c.instances[j].link.set(
-        FaultPlan {
-            delay: Some((Duration::from_millis(250), Duration::from_millis(250))),
-            ..Default::default()
-        }
-        .with_only(&["wal/"]),
-    );
     let h = c.instances[j].open(&c.id).await?;
+    let manifest = c.truth_manifest().await?;
+    let key = walgit_proto::keys::pack_key(&manifest.packs[0].checksum);
+    let (entered, release) = c.instances[j].link.gate_next_get(key);
     let tasks = c.instances[j].registry.tasks().clone();
     let repo = c.id.to_string();
     let owner = {
         let h = h.clone();
         tokio::spawn(async move { h.sync().await.map(drop) })
     };
-    tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            if tasks.running(&repo).iter().any(|t| t.kind == "materialize") {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(1)).await;
-        }
-    })
-    .await?;
+    tokio::time::timeout(Duration::from_secs(5), entered).await??;
+    ensure!(!owner.is_finished(), "owner finished while GET was held");
     owner.abort();
     ensure!(owner.await.unwrap_err().is_cancelled());
-    let running = tasks.running(&repo);
-    let recent = tasks.recent(&repo);
     ensure!(
-        running.iter().any(|t| t.kind == "materialize")
-            || recent
-                .iter()
-                .any(|t| t.kind == "materialize" && t.ok == Some(true)),
+        tasks.running(&repo).iter().any(|t| t.kind == "materialize"),
         "cancelled request abandoned its still-live materialization worker"
     );
-    c.instances[j].link.heal();
+    release
+        .send(())
+        .map_err(|_| anyhow!("worker dropped the GET gate"))?;
     tokio::time::timeout(Duration::from_secs(20), h.sync()).await??;
     ensure!(h.packs_ready());
     ensure!(tasks.running(&repo).is_empty());
@@ -2957,6 +2943,127 @@ async fn materialize_drains_pack_children_on_error() -> Result<()> {
         "materialization returned before its successful pack child completed"
     );
     c.instances[j].link.heal();
+    tokio::time::timeout(Duration::from_secs(20), h.sync()).await??;
+    ensure!(h.packs_ready());
+    ensure!(
+        c.instances[j]
+            .registry
+            .tasks()
+            .running(&c.id.to_string())
+            .is_empty()
+    );
+    check_truth(&c, std::slice::from_ref(&p)).await?;
+    Ok(())
+}
+
+/// A panic in a pack child must be reported, without detaching the
+/// healthy sibling or preventing a later retry from reconstructing the repo.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn materialize_child_panic_drains_and_recovers() -> Result<()> {
+    let mut c = Cluster::new(71233, 1).await?;
+    let mut p = Pusher::new(0);
+    for _ in 0..2 {
+        ensure!(
+            p.push_once(&c.instances[0], &c.id, Duration::from_secs(10))
+                .await?
+        );
+    }
+    let manifest = c.truth_manifest().await?;
+    ensure!(manifest.packs.len() == 2);
+    let first = walgit_proto::keys::pack_key(&manifest.packs[0].checksum);
+    let second = &manifest.packs[1].checksum;
+    let j = c.add_instance("panic-drain", &|_| {});
+    let h = c.instances[j].open(&c.id).await?;
+    let second_path = h
+        .local()
+        .pack_path(&gix_hash::ObjectId::from_hex(second.as_bytes())?);
+    let link = &c.instances[j].link;
+    link.set(FaultPlan {
+        panic_once_keys: vec![format!("get:{first}")],
+        ..Default::default()
+    });
+    let (entered, release) = link.gate_next_get(walgit_proto::keys::pack_key(second));
+    let owner = {
+        let h = h.clone();
+        tokio::spawn(async move { h.sync().await.map(drop) })
+    };
+    tokio::time::timeout(Duration::from_secs(5), entered).await??;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while link.stats().panics.load(Ordering::SeqCst) == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await?;
+    ensure!(!second_path.exists());
+    ensure!(
+        !owner.is_finished(),
+        "panic released materialization before sibling settled"
+    );
+    release
+        .send(())
+        .map_err(|_| anyhow!("healthy sibling dropped gate"))?;
+    let result = tokio::time::timeout(Duration::from_secs(10), owner).await??;
+    ensure!(result.is_err());
+    ensure!(
+        second_path.exists(),
+        "healthy sibling not installed before error"
+    );
+    link.heal();
+    tokio::time::timeout(Duration::from_secs(20), h.sync()).await??;
+    ensure!(h.packs_ready());
+    ensure!(
+        c.instances[j]
+            .registry
+            .tasks()
+            .running(&c.id.to_string())
+            .is_empty()
+    );
+    check_truth(&c, std::slice::from_ref(&p)).await?;
+    Ok(())
+}
+
+/// A bounded caller timeout must not drop the active materialization owner.
+/// A healthy instance remains available; the original worker resumes when
+/// the delayed storage operation is released.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn materialize_caller_timeout_preserves_worker_and_core() -> Result<()> {
+    let mut c = Cluster::new(71234, 1).await?;
+    let mut p = Pusher::new(0);
+    ensure!(
+        p.push_once(&c.instances[0], &c.id, Duration::from_secs(10))
+            .await?
+    );
+    let manifest = c.truth_manifest().await?;
+    let j = c.add_instance("timeout-owner", &|_| {});
+    let h = c.instances[j].open(&c.id).await?;
+    let (entered, release) = c.instances[j]
+        .link
+        .gate_next_get(walgit_proto::keys::pack_key(&manifest.packs[0].checksum));
+    let mut owner = Box::pin(h.sync());
+    // Drive the real request until it reaches the storage barrier.
+    tokio::select! {
+        result = &mut owner => anyhow::bail!("request finished before gate: {}", result.is_ok()),
+        result = tokio::time::timeout(Duration::from_secs(5), entered) => { result??; }
+    }
+    ensure!(
+        tokio::time::timeout(Duration::from_millis(50), &mut owner)
+            .await
+            .is_err()
+    );
+    drop(owner);
+    ensure!(
+        c.instances[j]
+            .registry
+            .tasks()
+            .running(&c.id.to_string())
+            .iter()
+            .any(|t| t.kind == "materialize")
+    );
+    let healthy = c.instances[0].open(&c.id).await?;
+    tokio::time::timeout(Duration::from_secs(5), healthy.sync()).await??;
+    release
+        .send(())
+        .map_err(|_| anyhow!("worker dropped the GET gate"))?;
     tokio::time::timeout(Duration::from_secs(20), h.sync()).await??;
     ensure!(h.packs_ready());
     ensure!(
